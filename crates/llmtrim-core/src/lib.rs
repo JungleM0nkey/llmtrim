@@ -399,11 +399,7 @@ pub fn compress_with_config_model_recovery_passthrough(
     // `auto` resolves the preset from the request shape (structural, zero-model).
     let routed;
     let config = if config.auto {
-        // Explicit lossless fallback: `route` only returns known preset names today, but a
-        // future label without a matching preset must degrade to the safe baseline, not to
-        // `auto` (which `unwrap_or_default` would now give after the default flip).
-        routed = config::DenseConfig::preset(route(&req, adapter.as_ref()))
-            .unwrap_or_else(config::DenseConfig::lossless);
+        routed = resolve_routed_config(config, &req, adapter.as_ref());
         &routed
     } else {
         config
@@ -479,8 +475,7 @@ pub fn compress_with_session(
 
     let routed;
     let config = if config.auto {
-        routed = config::DenseConfig::preset(route(&req, adapter.as_ref()))
-            .unwrap_or_else(config::DenseConfig::lossless);
+        routed = resolve_routed_config(config, &req, adapter.as_ref());
         &routed
     } else {
         config
@@ -576,6 +571,32 @@ pub fn compress_with_session(
         },
         block_provenance,
     })
+}
+
+/// Resolve `auto` shape-routing into a concrete preset while preserving explicit caller-set
+/// runtime/v1.1 passthrough overrides (`assume_rtk_shell`, `rtk_passthrough_max_tokens`,
+/// `ccr_allow_cli_recall`, `tool_stub_mode`) that would otherwise be wiped by `preset(...)`.
+fn resolve_routed_config(
+    base: &config::DenseConfig,
+    req: &Request,
+    adapter: &dyn provider::Provider,
+) -> config::DenseConfig {
+    let mut routed = config::DenseConfig::preset(route(req, adapter))
+        .unwrap_or_else(config::DenseConfig::lossless);
+    let defaults = config::DenseConfig::lossless();
+    if base.assume_rtk_shell {
+        routed.assume_rtk_shell = true;
+    }
+    if base.rtk_passthrough_max_tokens != defaults.rtk_passthrough_max_tokens {
+        routed.rtk_passthrough_max_tokens = base.rtk_passthrough_max_tokens;
+    }
+    if base.ccr_allow_cli_recall != defaults.ccr_allow_cli_recall {
+        routed.ccr_allow_cli_recall = base.ccr_allow_cli_recall;
+    }
+    if base.tool_stub_mode != defaults.tool_stub_mode {
+        routed.tool_stub_mode = base.tool_stub_mode.clone();
+    }
+    routed
 }
 
 /// Stable entrypoint for integration adapters (e.g. Continue.dev, LangChain, OpenCode).
@@ -1417,6 +1438,43 @@ mod tests {
         assert!(
             !content.starts_with("[llmtrim:ccr"),
             "CcrStage must still honor ccr_allow_cli_recall=false independently: {content}"
+        );
+    }
+
+    #[test]
+    fn auto_routing_preserves_assume_rtk_shell_override() {
+        // Medium Bash log (<1200 tokens, >toolout_min_lines) that `ToolOutputStage` would
+        // normally window, unless `assume_rtk_shell = true` survives `auto` shape-routing.
+        let rtk_log = (0..65)
+            .map(|i| format!("src/mod_{i:02}.rs:{i}: ok"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let input = serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "tools": [{"name": "Bash", "description": "Run shell", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_rtk", "name": "Bash", "input": {"command": "git status"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_rtk", "content": rtk_log}
+                ]}
+            ]
+        })
+        .to_string();
+
+        let mut cfg = config::DenseConfig::auto();
+        cfg.assume_rtk_shell = true;
+        let out = compress_with_config(&input, Some(ProviderKind::Anthropic), &cfg)
+            .expect("auto + assume_rtk_shell");
+        let body: Value = serde_json::from_str(&out.request_json).unwrap();
+        let content = body
+            .pointer("/messages/1/content/0/content")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert_eq!(
+            content, rtk_log,
+            "auto shape-routing must preserve assume_rtk_shell=true and pass through compact shell output"
         );
     }
 }

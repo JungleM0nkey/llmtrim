@@ -6710,8 +6710,16 @@ mod imp {
         // settings, then snapshotted onto the handler.
         let exclusions = llmtrim_core::config::exclusions();
 
-        let loaded_config = Arc::new(DenseConfig::load_for_interceptor());
-        let enable_recall = RuntimeConfig::get().first_arrival_recall
+        let mut loaded_config = DenseConfig::load_for_interceptor();
+        let runtime_cfg = RuntimeConfig::get();
+        if runtime_cfg.assume_rtk_shell {
+            loaded_config.assume_rtk_shell = true;
+        }
+        if let Some(max_tok) = runtime_cfg.rtk_passthrough_max_tokens {
+            loaded_config.rtk_passthrough_max_tokens = max_tok;
+        }
+        let loaded_config = Arc::new(loaded_config);
+        let enable_recall = runtime_cfg.first_arrival_recall
             || loaded_config.ccr
             || loaded_config.auto
             || llmtrim_core::stages::tool_stub::ToolStubMode::parse(&loaded_config.tool_stub_mode)
