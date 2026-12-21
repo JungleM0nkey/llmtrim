@@ -94,7 +94,20 @@ fn stages_for(_provider: ProviderKind, config: &config::DenseConfig) -> Vec<Box<
             min_tokens: config.dedup_delta_min_tokens,
             max_diff_token_ratio: config.dedup_delta_max_diff_ratio,
             context_lines: config.dedup_delta_context_lines,
-            ccr_trigger_tokens: 2500,
+            ccr_trigger_tokens: config.ccr_trigger_tokens,
+        }));
+    }
+    // Cost-gated LiveTail CCR runs after `dedup_delta` (respecting anti-deadlock exemptions)
+    // and before `toolout` so large recoverable tool results evict cleanly to recallable stubs.
+    if config.ccr {
+        stages.push(Box::new(stages::CcrStage {
+            trigger_tokens: config.ccr_trigger_tokens,
+            high_occupancy_ratio: config.ccr_high_occupancy_ratio,
+            expected_recall_prob: config.ccr_expected_recall_prob,
+            horizon_turns: config.cost_gate_horizon_turns,
+            expected_rebuilds: config.cost_gate_expected_rebuilds,
+            allow_cli_recall: config.ccr_allow_cli_recall,
+            ..stages::CcrStage::default()
         }));
     }
     // Stage T (input, lossy): compress tool outputs (logs/diffs/grep) first, so the
@@ -449,6 +462,7 @@ pub fn compress_with_session(
     req.set_model_hint(model_override);
     req.set_live_tail_start(live_tail_start);
     req.set_prior_provenance(prior_provenance);
+    req.set_route_context(session.route_context().clone());
     req.set_toolout_passthrough(toolout_passthrough);
 
     let routed;
@@ -461,9 +475,15 @@ pub fn compress_with_session(
     };
     req.set_rtk_passthrough(config.assume_rtk_shell, config.rtk_passthrough_max_tokens);
 
-    // Admit recoverable handles ONLY when the host declares recall capability (`McpTool` or
-    // `CliBash`), ensuring read-only subagents (`RecallCapability::None`) receive zero handles.
-    if session.route_context().recall_cap != session::RecallCapability::None {
+    // Admit recoverable handles ONLY when the host declares recall capability (`McpTool`, or
+    // `CliBash` when `ccr_allow_cli_recall` is enabled), ensuring read-only subagents
+    // (`RecallCapability::None`) receive zero handles.
+    let can_recall = match session.route_context().recall_cap {
+        session::RecallCapability::None => false,
+        session::RecallCapability::McpTool => true,
+        session::RecallCapability::CliBash => config.ccr_allow_cli_recall,
+    };
+    if can_recall {
         let idx = ir::ToolInvocationIndex::from_request(&req);
         let session_id = session.route_context().session_id.clone();
         let mut hints = BTreeMap::new();

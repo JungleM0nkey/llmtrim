@@ -1,6 +1,7 @@
 //! Compression stages.
 
 pub mod cache;
+pub mod ccr;
 pub mod dedup;
 pub mod dedup_delta;
 pub mod hygiene;
@@ -20,6 +21,7 @@ pub mod toolout;
 pub mod tools;
 
 pub use cache::CacheStage;
+pub use ccr::CcrStage;
 pub use dedup::DedupStage;
 pub use dedup_delta::DedupDeltaStage;
 pub use hygiene::HygieneStage;

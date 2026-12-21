@@ -69,6 +69,32 @@ pub struct Record {
     pub outcome: Option<String>,
 }
 
+/// Per-stage v1.1 token savings attribution recorded alongside a compression event.
+///
+/// Values are token counts saved by each v1.1 stage on a single turn (when writing)
+/// or summed across turns (when querying). Pre-v1.1 rows store `NULL` in SQLite and
+/// aggregate as `0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StageSavings {
+    pub dedup_delta: i64,
+    pub ccr: i64,
+    pub tool_stub: i64,
+}
+
+impl StageSavings {
+    /// Total tokens saved across all v1.1 stages.
+    pub fn total(&self) -> i64 {
+        self.dedup_delta
+            .saturating_add(self.ccr)
+            .saturating_add(self.tool_stub)
+    }
+
+    /// True when no v1.1 stage recorded positive savings (`total() <= 0`).
+    pub fn is_empty(&self) -> bool {
+        self.total() <= 0
+    }
+}
+
 /// One attributed proxy turn for the breakdown view: identity + provider-reported usage +
 /// the pricing snapshot frozen at the time of the request. Per-source dollars are
 /// derived at render from the blocks' token splits times these frozen rates, so a
@@ -399,7 +425,10 @@ impl Tracker {
                     cache_write_tokens INTEGER,
                     output_shaped INTEGER,
                     frozen_input_tokens INTEGER,
-                    outcome TEXT
+                    outcome TEXT,
+                    dedup_delta_saved INTEGER,
+                    ccr_saved INTEGER,
+                    tool_stub_saved INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS breakdown_turns (
                     id            INTEGER PRIMARY KEY,
@@ -465,6 +494,9 @@ impl Tracker {
             "cache_write_tokens",
             "output_shaped",
             "frozen_input_tokens",
+            "dedup_delta_saved",
+            "ccr_saved",
+            "tool_stub_saved",
         ] {
             if let Err(e) = self.conn.execute(
                 &format!("ALTER TABLE compressions ADD COLUMN {col} INTEGER"),
@@ -721,6 +753,107 @@ impl Tracker {
             )
             .context("failed to record compression")?;
         Ok(())
+    }
+
+    /// Record a compression event together with per-stage v1.1 savings attribution.
+    ///
+    /// Legacy callers continue using [`Self::record`], which leaves the stage columns
+    /// `NULL` (aggregated as `0` by [`Self::stage_savings_summary`]).
+    pub fn record_with_stages(&self, r: &Record, stages: &StageSavings) -> Result<()> {
+        let ts = chrono::Utc::now().to_rfc3339();
+        self.record_with_stages_and_ts(r, stages, &ts)
+    }
+
+    fn record_with_stages_and_ts(
+        &self,
+        r: &Record,
+        stages: &StageSavings,
+        ts: &str,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO compressions
+                    (ts, provider, model, tokenizer, exact, input_before, input_after,
+                     output_before, output_after, compress_micros, cache_read_tokens,
+                     fresh_input_tokens, cache_write_tokens, output_shaped, frozen_input_tokens,
+                     outcome, dedup_delta_saved, ccr_saved, tool_stub_saved)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                         ?17, ?18, ?19)",
+                params![
+                    ts,
+                    r.provider,
+                    r.model,
+                    r.tokenizer,
+                    i64::from(r.exact),
+                    r.input_before,
+                    r.input_after,
+                    r.output_before,
+                    r.output_after,
+                    r.compress_micros,
+                    r.cache_read_tokens,
+                    r.fresh_input_tokens,
+                    r.cache_write_tokens,
+                    r.output_shaped.map(i64::from),
+                    r.frozen_input_tokens,
+                    r.outcome,
+                    stages.dedup_delta,
+                    stages.ccr,
+                    stages.tool_stub,
+                ],
+            )
+            .context("failed to record compression with stage savings")?;
+        Ok(())
+    }
+
+    /// Aggregate per-stage v1.1 token savings across all rows in `compressions`.
+    ///
+    /// Pre-v1.1 rows and legacy [`Self::record`] rows carry `NULL` stage columns and
+    /// contribute `0` to each sum.
+    pub fn stage_savings_summary(&self) -> Result<StageSavings> {
+        self.conn
+            .query_row(
+                "SELECT COALESCE(SUM(dedup_delta_saved), 0),
+                        COALESCE(SUM(ccr_saved), 0),
+                        COALESCE(SUM(tool_stub_saved), 0)
+                 FROM compressions",
+                [],
+                |row| {
+                    Ok(StageSavings {
+                        dedup_delta: row.get(0)?,
+                        ccr: row.get(1)?,
+                        tool_stub: row.get(2)?,
+                    })
+                },
+            )
+            .context("failed to summarize stage savings")
+    }
+
+    /// Aggregate per-stage v1.1 token savings for rows recorded at or after
+    /// `since_epoch_secs` (UTC Unix epoch seconds).
+    ///
+    /// Uses a sargable RFC-3339 UTC lower bound (`ts >= ?1`) backed by
+    /// `idx_compressions_ts`.
+    pub fn stage_savings_since(&self, since_epoch_secs: i64) -> Result<StageSavings> {
+        let since_ts = chrono::DateTime::from_timestamp(since_epoch_secs, 0)
+            .ok_or_else(|| anyhow::anyhow!("invalid Unix epoch timestamp: {since_epoch_secs}"))?
+            .to_rfc3339();
+        self.conn
+            .query_row(
+                "SELECT COALESCE(SUM(dedup_delta_saved), 0),
+                        COALESCE(SUM(ccr_saved), 0),
+                        COALESCE(SUM(tool_stub_saved), 0)
+                 FROM compressions
+                 WHERE ts >= ?1",
+                params![since_ts],
+                |row| {
+                    Ok(StageSavings {
+                        dedup_delta: row.get(0)?,
+                        ccr: row.get(1)?,
+                        tool_stub: row.get(2)?,
+                    })
+                },
+            )
+            .context("failed to summarize stage savings since timestamp")
     }
 
     /// Insert one breakdown turn and its attributed blocks in a single transaction. Returns the
@@ -1650,5 +1783,191 @@ mod tests {
             .unwrap();
         t.maybe_reprice_unpriced_daily().unwrap();
         assert_eq!(rates_row(&t, "sess-late"), (5.0, 25.0, 0.5, 6.25, 7_875));
+    }
+
+    #[test]
+    fn pre_v1_1_ledger_migrates_stage_savings_columns_cleanly() {
+        // Pre-v1.1 SQLite DB without dedup_delta_saved / ccr_saved / tool_stub_saved.
+        let path = std::env::temp_dir().join(format!(
+            "llmtrim-pre-v1_1-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE compressions (
+                        id INTEGER PRIMARY KEY,
+                        ts TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        model TEXT,
+                        tokenizer TEXT NOT NULL,
+                        exact INTEGER NOT NULL,
+                        input_before INTEGER NOT NULL,
+                        input_after INTEGER NOT NULL,
+                        output_before INTEGER,
+                        output_after INTEGER
+                    );
+                    INSERT INTO compressions
+                        (ts, provider, model, tokenizer, exact, input_before, input_after)
+                    VALUES ('2026-01-01T00:00:00+00:00', 'anthropic', 'claude-sonnet-4',
+                            'tiktoken', 1, 1000, 700);",
+                )
+                .unwrap();
+        }
+
+        let tracker = Tracker::open_at(&path).expect("pre-v1.1 DB migrates cleanly");
+        assert_eq!(
+            tracker.stage_savings_summary().unwrap(),
+            StageSavings::default(),
+            "migrated pre-v1.1 rows default to zero stage savings"
+        );
+        assert_eq!(tracker.summary().unwrap().events, 1);
+
+        // Recording new stage savings after migration works alongside legacy rows.
+        let stages = StageSavings {
+            dedup_delta: 120,
+            ccr: 80,
+            tool_stub: 45,
+        };
+        tracker
+            .record_with_stages(&rec("anthropic", true, 500, 255), &stages)
+            .unwrap();
+        assert_eq!(tracker.stage_savings_summary().unwrap(), stages);
+        assert_eq!(tracker.summary().unwrap().events, 2);
+
+        // Re-running migrate is idempotent.
+        tracker.migrate().expect("second migrate is idempotent");
+
+        drop(tracker);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_with_stages_and_stage_savings_summary() {
+        let t = Tracker::open_in_memory().unwrap();
+        assert_eq!(t.stage_savings_summary().unwrap(), StageSavings::default());
+        assert!(t.stage_savings_summary().unwrap().is_empty());
+
+        t.record_with_stages(
+            &rec("anthropic", true, 1000, 600),
+            &StageSavings {
+                dedup_delta: 200,
+                ccr: 150,
+                tool_stub: 50,
+            },
+        )
+        .unwrap();
+        t.record_with_stages(
+            &rec("openai", true, 800, 500),
+            &StageSavings {
+                dedup_delta: 100,
+                ccr: 120,
+                tool_stub: 80,
+            },
+        )
+        .unwrap();
+
+        let sum = t.stage_savings_summary().unwrap();
+        assert_eq!(
+            sum,
+            StageSavings {
+                dedup_delta: 300,
+                ccr: 270,
+                tool_stub: 130,
+            }
+        );
+        assert_eq!(sum.total(), 700);
+        assert!(!sum.is_empty());
+        assert_eq!(t.summary().unwrap().events, 2);
+    }
+
+    #[test]
+    fn legacy_record_leaves_stage_savings_zero() {
+        let t = Tracker::open_in_memory().unwrap();
+        t.record(&rec("anthropic", true, 1000, 800)).unwrap();
+        t.record(&rec("openai", true, 500, 400)).unwrap();
+
+        let sum = t.stage_savings_summary().unwrap();
+        assert_eq!(sum, StageSavings::default());
+        assert!(sum.is_empty());
+        assert_eq!(t.summary().unwrap().events, 2);
+
+        // Mixing legacy record() and record_with_stages() only credits stage rows.
+        let stages = StageSavings {
+            dedup_delta: 30,
+            ccr: 20,
+            tool_stub: 10,
+        };
+        t.record_with_stages(&rec("anthropic", true, 400, 340), &stages)
+            .unwrap();
+        assert_eq!(t.stage_savings_summary().unwrap(), stages);
+        assert_eq!(t.summary().unwrap().events, 3);
+    }
+
+    #[test]
+    fn stage_savings_since_filters_by_timestamp_window() {
+        let t = Tracker::open_in_memory().unwrap();
+        // 2026-06-01T00:00:00Z = 1780272000
+        let cutoff_secs: i64 = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00+00:00")
+            .unwrap()
+            .timestamp();
+
+        // Before cutoff — excluded.
+        t.record_with_stages_and_ts(
+            &rec("anthropic", true, 500, 300),
+            &StageSavings {
+                dedup_delta: 100,
+                ccr: 50,
+                tool_stub: 25,
+            },
+            "2026-05-31T23:59:59.999999+00:00",
+        )
+        .unwrap();
+        // Exactly at cutoff — included.
+        t.record_with_stages_and_ts(
+            &rec("anthropic", true, 400, 300),
+            &StageSavings {
+                dedup_delta: 40,
+                ccr: 30,
+                tool_stub: 20,
+            },
+            "2026-06-01T00:00:00+00:00",
+        )
+        .unwrap();
+        // After cutoff (with sub-second precision as Utc::now().to_rfc3339() writes) — included.
+        t.record_with_stages_and_ts(
+            &rec("openai", true, 300, 200),
+            &StageSavings {
+                dedup_delta: 10,
+                ccr: 15,
+                tool_stub: 5,
+            },
+            "2026-06-01T00:00:00.123456+00:00",
+        )
+        .unwrap();
+
+        let windowed = t.stage_savings_since(cutoff_secs).unwrap();
+        assert_eq!(
+            windowed,
+            StageSavings {
+                dedup_delta: 50,
+                ccr: 45,
+                tool_stub: 25,
+            }
+        );
+        // Full summary still includes all three rows.
+        assert_eq!(
+            t.stage_savings_summary().unwrap(),
+            StageSavings {
+                dedup_delta: 150,
+                ccr: 95,
+                tool_stub: 50,
+            }
+        );
     }
 }

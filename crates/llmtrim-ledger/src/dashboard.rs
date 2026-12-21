@@ -11,7 +11,7 @@ use rusqlite::{OpenFlags, params};
 use serde::Serialize;
 
 use crate::breakdown_db::BreakdownDb;
-use crate::tracking::Period;
+use crate::tracking::{Period, StageSavings};
 
 // ---------------------------------------------------------------------------
 // Query result types
@@ -120,10 +120,46 @@ pub struct DashboardTotals {
 pub struct Dashboard {
     pub cards: Vec<AgentCard>,
     pub totals: DashboardTotals,
+    /// Per-stage v1.1 token savings breakdown. Omitted from serialized output when all
+    /// stage counts are zero so pre-v1.1 / zero-stage payloads stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_savings: Option<StageSavings>,
     /// RFC-3339 timestamp when this snapshot was built.
     pub generated_at: String,
     /// Seconds until the next poll; drives the "Next update in Ns" footer.
     pub next_update_secs: u64,
+}
+
+impl Dashboard {
+    /// Attach per-stage v1.1 savings to this dashboard snapshot.
+    ///
+    /// Only populates `stage_savings` when `dedup_delta + ccr + tool_stub > 0`,
+    /// leaving zero-stage snapshots unchanged.
+    pub fn with_stage_savings(mut self, stages: StageSavings) -> Self {
+        self.stage_savings = (!stages.is_empty()).then_some(stages);
+        self
+    }
+
+    /// Format the v1.1 per-stage savings breakdown line when positive stage savings are
+    /// present, or `None` when absent / all zero.
+    pub fn stage_savings_line(&self) -> Option<String> {
+        self.stage_savings
+            .as_ref()
+            .and_then(format_stage_savings_line)
+    }
+}
+
+/// Render the v1.1 per-stage savings breakdown line when `dedup_delta + ccr + tool_stub > 0`.
+///
+/// Returns `None` when no v1.1 stage saved tokens so callers omit the line cleanly.
+pub fn format_stage_savings_line(stages: &StageSavings) -> Option<String> {
+    if stages.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "v1.1 stages: dedup_delta={} ccr={} tool_stub={}",
+        stages.dedup_delta, stages.ccr, stages.tool_stub
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +394,45 @@ impl BreakdownDb {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("failed to collect session_aggregates")
     }
+
+    /// Read-only per-stage v1.1 savings summary from `compressions`.
+    ///
+    /// Safe against pre-v1.1 ledgers opened read-only (via [`Self::open_readonly`], which
+    /// skips `migrate()`): if `compressions` or any v1.1 stage column is absent, returns
+    /// [`StageSavings::default`] instead of failing the dashboard poll.
+    pub fn stage_savings_summary(&self) -> Result<StageSavings> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(compressions)")
+            .context("failed to inspect compressions columns")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .context("failed to query compressions columns")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to collect compressions columns")?;
+        let has_stage_cols = ["dedup_delta_saved", "ccr_saved", "tool_stub_saved"]
+            .iter()
+            .all(|required| cols.iter().any(|c| c == required));
+        if !has_stage_cols {
+            return Ok(StageSavings::default());
+        }
+        self.conn
+            .query_row(
+                "SELECT COALESCE(SUM(dedup_delta_saved), 0),
+                        COALESCE(SUM(ccr_saved), 0),
+                        COALESCE(SUM(tool_stub_saved), 0)
+                 FROM compressions",
+                [],
+                |row| {
+                    Ok(StageSavings {
+                        dedup_delta: row.get(0)?,
+                        ccr: row.get(1)?,
+                        tool_stub: row.get(2)?,
+                    })
+                },
+            )
+            .context("failed to query stage_savings_summary")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -535,9 +610,24 @@ pub fn build_dashboard(
             bill_micros: total_bill,
         },
         cards,
+        stage_savings: None,
         generated_at,
         next_update_secs,
     }
+}
+
+/// Pure transform like [`build_dashboard`], additionally attaching per-stage v1.1 savings
+/// when `stage_savings.total() > 0` (omitted when zero so zero-stage payloads stay identical
+/// to [`build_dashboard`]).
+pub fn build_dashboard_with_stages(
+    aggregates: Vec<AgentAggregate>,
+    trends: HashMap<String, Vec<f64>>,
+    stage_savings: StageSavings,
+    generated_at: String,
+    next_update_secs: u64,
+) -> Dashboard {
+    build_dashboard(aggregates, trends, generated_at, next_update_secs)
+        .with_stage_savings(stage_savings)
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,5 +1346,127 @@ mod tests {
         assert_eq!(session_label(None, Some("id")), "id");
         assert_eq!(session_label(Some(""), Some("")), "(unnamed session)");
         assert_eq!(session_label(None, None), "(unnamed session)");
+    }
+
+    // --- v1.1 per-stage savings surfacing ---
+
+    #[test]
+    fn dashboard_zero_stage_savings_is_unchanged() {
+        let base = build_dashboard(vec![], HashMap::new(), "2026-06-01T00:00:00Z".into(), 30);
+        let with_zero = build_dashboard_with_stages(
+            vec![],
+            HashMap::new(),
+            StageSavings::default(),
+            "2026-06-01T00:00:00Z".into(),
+            30,
+        );
+        assert_eq!(base.stage_savings, None);
+        assert_eq!(with_zero.stage_savings, None);
+        assert_eq!(with_zero.stage_savings_line(), None);
+        assert_eq!(format_stage_savings_line(&StageSavings::default()), None);
+
+        let base_json = serde_json::to_string_pretty(&base).expect("serialize base");
+        let zero_json = serde_json::to_string_pretty(&with_zero).expect("serialize zero");
+        assert_eq!(base_json, zero_json, "zero stage savings must omit field");
+        assert!(
+            !zero_json.contains("stage_savings"),
+            "zero stage savings must not appear in JSON: {zero_json}"
+        );
+    }
+
+    #[test]
+    fn dashboard_nonzero_stage_savings_renders_breakdown() {
+        let stages = StageSavings {
+            dedup_delta: 420,
+            ccr: 180,
+            tool_stub: 95,
+        };
+        let dash = build_dashboard_with_stages(
+            vec![],
+            HashMap::new(),
+            stages,
+            "2026-06-01T00:00:00Z".into(),
+            30,
+        );
+        assert_eq!(dash.stage_savings, Some(stages));
+
+        let line = dash
+            .stage_savings_line()
+            .expect("non-zero stage savings renders a line");
+        assert!(line.contains("dedup_delta=420"), "line={line}");
+        assert!(line.contains("ccr=180"), "line={line}");
+        assert!(line.contains("tool_stub=95"), "line={line}");
+        assert_eq!(format_stage_savings_line(&stages), Some(line));
+
+        let json = serde_json::to_string_pretty(&dash).expect("serialize");
+        assert!(json.contains("\"stage_savings\""), "json={json}");
+        assert!(json.contains("\"dedup_delta\": 420"), "json={json}");
+        assert!(json.contains("\"ccr\": 180"), "json={json}");
+        assert!(json.contains("\"tool_stub\": 95"), "json={json}");
+    }
+
+    #[test]
+    fn breakdown_db_stage_savings_summary_handles_migrated_and_pre_v1_1_readonly() {
+        // Migrated DB with recorded stage savings.
+        let tracker = Tracker::open_in_memory().expect("tracker");
+        let rec = crate::tracking::Record {
+            provider: "anthropic".into(),
+            model: Some("claude-sonnet-4".into()),
+            tokenizer: "tiktoken".into(),
+            exact: true,
+            input_before: 1_000,
+            input_after: 600,
+            output_before: None,
+            output_after: None,
+            compress_micros: None,
+            cache_read_tokens: None,
+            fresh_input_tokens: None,
+            cache_write_tokens: None,
+            output_shaped: None,
+            frozen_input_tokens: None,
+            outcome: None,
+        };
+        let stages = StageSavings {
+            dedup_delta: 200,
+            ccr: 120,
+            tool_stub: 80,
+        };
+        tracker.record_with_stages(&rec, &stages).expect("record");
+        let db = BreakdownDb::from_connection(tracker.into_connection());
+        assert_eq!(db.stage_savings_summary().expect("summary"), stages);
+
+        // Pre-v1.1 DB opened read-only (no migrate): missing stage columns must not fail.
+        let path = std::env::temp_dir().join(format!(
+            "llmtrim-ro-pre-v1_1-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let conn = rusqlite::Connection::open(&path).expect("create legacy db");
+            conn.execute_batch(
+                "CREATE TABLE breakdown_turns (id INTEGER PRIMARY KEY);
+                 CREATE TABLE compressions (
+                     id INTEGER PRIMARY KEY,
+                     ts TEXT NOT NULL,
+                     provider TEXT NOT NULL,
+                     tokenizer TEXT NOT NULL,
+                     exact INTEGER NOT NULL,
+                     input_before INTEGER NOT NULL,
+                     input_after INTEGER NOT NULL
+                 );",
+            )
+            .expect("seed legacy schema");
+        }
+        let ro = BreakdownDb::open_readonly(&path).expect("open readonly");
+        assert_eq!(
+            ro.stage_savings_summary()
+                .expect("pre-v1.1 readonly returns zero"),
+            StageSavings::default()
+        );
+        drop(ro);
+        let _ = std::fs::remove_file(&path);
     }
 }

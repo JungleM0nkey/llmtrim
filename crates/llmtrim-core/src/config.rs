@@ -156,6 +156,22 @@ pub struct DenseConfig {
     pub dedup_delta_max_diff_ratio: f32,
     /// Context lines included around each Myers unified diff hunk.
     pub dedup_delta_context_lines: usize,
+    /// Cost-gated LiveTail Contextual Compression & Recall stubbing (`stages::ccr`).
+    /// Off in `safe`/`lossless`, on in `agent`.
+    pub ccr: bool,
+    /// Baseline raw-token threshold before `stages::ccr` considers evicting a `LiveTail` tool result.
+    pub ccr_trigger_tokens: usize,
+    /// Context occupancy ratio (`estimated_total_tokens / context_window`) above which
+    /// `stages::ccr` halves `ccr_trigger_tokens` for `LiveTail` candidates only.
+    pub ccr_high_occupancy_ratio: f32,
+    /// Allow CLI shell recall (`llmtrim recall <handle> ...`) when MCP recall tool is absent.
+    pub ccr_allow_cli_recall: bool,
+    /// Expected probability that the agent recalls an evicted CCR payload.
+    pub ccr_expected_recall_prob: f32,
+    /// Expected remaining turns over which kept tokens would be re-read from prompt cache.
+    pub cost_gate_horizon_turns: u16,
+    /// Expected cache rebuilds over the horizon (used for explicit-write backends).
+    pub cost_gate_expected_rebuilds: f32,
     /// Treat compact shell outputs under `rtk_passthrough_max_tokens` as `PreCompactedShell`
     /// so `toolout` skips lossy middle-clipping on transparent `rtk` PreToolUse hook outputs.
     pub assume_rtk_shell: bool,
@@ -282,6 +298,13 @@ impl DenseConfig {
             dedup_delta_min_tokens: 300,
             dedup_delta_max_diff_ratio: 0.45,
             dedup_delta_context_lines: 3,
+            ccr: false,
+            ccr_trigger_tokens: 2500,
+            ccr_high_occupancy_ratio: 0.60,
+            ccr_allow_cli_recall: true,
+            ccr_expected_recall_prob: 0.10,
+            cost_gate_horizon_turns: 10,
+            cost_gate_expected_rebuilds: 0.25,
             assume_rtk_shell: false,
             rtk_passthrough_max_tokens: 1200,
             toolout_max_lines: 40,
@@ -432,6 +455,7 @@ impl DenseConfig {
                 c.tool_minify_schema = true;
                 c.cache = true;
                 c.dedup_delta = true;
+                c.ccr = true;
                 c.toolout = true; // window log/diff/grep tool results (the agent read path)
                 c.serialize_flatten = true; // dot-flatten nested tool-result JSON
                 c.serialize_buckets = true; // bucket heterogeneous record arrays

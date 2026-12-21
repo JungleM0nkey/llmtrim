@@ -14,7 +14,7 @@ use std::str::FromStr;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use crate::session::BlockProvenance;
+use crate::session::{BlockProvenance, RouteContext};
 
 /// The closed LLM provider a request targets. llmtrim is API-only and
 /// provider-agnostic; each kind has its own wire shape and tokenizer.
@@ -73,6 +73,11 @@ pub struct Request {
     /// (handles Claude Code `PreToolUse` `rtk` hooks that rewrite commands transparently).
     assume_rtk_shell: bool,
     rtk_passthrough_max_tokens: usize,
+    /// Effective downstream route & capability context supplied by stateful hosts. Never serialized.
+    route_context: RouteContext,
+    /// Optional precomputed context occupancy (`estimated_total_tokens / context_window`).
+    /// Never serialized.
+    context_occupancy: Option<f32>,
 }
 
 impl Request {
@@ -96,6 +101,8 @@ impl Request {
             dedup_exempt_pointers: HashSet::new(),
             assume_rtk_shell: false,
             rtk_passthrough_max_tokens: 1200,
+            route_context: RouteContext::default(),
+            context_occupancy: None,
         }
     }
 
@@ -173,6 +180,22 @@ impl Request {
 
     pub fn rtk_passthrough_max_tokens(&self) -> usize {
         self.rtk_passthrough_max_tokens
+    }
+
+    pub fn set_route_context(&mut self, route_context: RouteContext) {
+        self.route_context = route_context;
+    }
+
+    pub fn route_context(&self) -> &RouteContext {
+        &self.route_context
+    }
+
+    pub fn set_context_occupancy(&mut self, occupancy: Option<f32>) {
+        self.context_occupancy = occupancy;
+    }
+
+    pub fn context_occupancy(&self) -> Option<f32> {
+        self.context_occupancy
     }
 
     /// The request's model id: the body's `model` field if present, else the out-of-band hint.
