@@ -194,17 +194,25 @@ impl Transform for ToolOutputStage {
         };
         let commands = passthrough::commands_by_id(req.raw());
         let patterns = req.toolout_passthrough();
+        let origin_index = crate::ir::ToolInvocationIndex::from_request(req);
+        let assume_rtk = req.assume_rtk_shell();
+        let rtk_max = req.rtk_passthrough_max_tokens();
         let exempt: HashSet<String> = first_arrival
             .iter()
             .chain(pointers.iter())
             .filter(|p| {
-                req.get_str(p).is_some_and(|raw| {
-                    passthrough::should_passthrough(
-                        raw,
-                        passthrough::command_for(&commands, req.raw(), p),
-                        patterns,
-                    )
-                })
+                req.is_dedup_exempt(p)
+                    || req.get_str(p).is_some_and(|raw| {
+                        matches!(
+                            origin_index.origin_class(p, raw, assume_rtk, rtk_max),
+                            crate::ir::OriginClass::InternalRecall
+                                | crate::ir::OriginClass::PreCompactedShell
+                        ) || passthrough::should_passthrough(
+                            raw,
+                            passthrough::command_for(&commands, req.raw(), p),
+                            patterns,
+                        )
+                    })
             })
             .cloned()
             .collect();

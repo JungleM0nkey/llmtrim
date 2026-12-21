@@ -51,6 +51,7 @@ pub mod pipeline;
 pub mod provider;
 pub mod quality_gate;
 pub mod select;
+pub mod session;
 pub mod stages;
 pub mod tokenizer;
 
@@ -86,6 +87,16 @@ pub struct CompressResult {
 /// one-line change here.
 fn stages_for(_provider: ProviderKind, config: &config::DenseConfig) -> Vec<Box<dyn Transform>> {
     let mut stages: Vec<Box<dyn Transform>> = Vec::new();
+    // Stateful cross-turn dedup & single-hop Myers diffs run before `toolout` so repeat/edited
+    // file reads fold cleanly and anti-deadlock escalations mark pointers exempt downstream.
+    if config.dedup_delta {
+        stages.push(Box::new(stages::DedupDeltaStage {
+            min_tokens: config.dedup_delta_min_tokens,
+            max_diff_token_ratio: config.dedup_delta_max_diff_ratio,
+            context_lines: config.dedup_delta_context_lines,
+            ccr_trigger_tokens: 2500,
+        }));
+    }
     // Stage T (input, lossy): compress tool outputs (logs/diffs/grep) first, so the
     // structure-aware windowing runs before generic prose pruning sees a giant log.
     if config.toolout {
@@ -372,6 +383,7 @@ pub fn compress_with_config_model_recovery_passthrough(
     } else {
         config
     };
+    req.set_rtk_passthrough(config.assume_rtk_shell, config.rtk_passthrough_max_tokens);
 
     let stages = stages_for(kind, config);
     let outcome = pipeline::run_gated(
@@ -394,6 +406,133 @@ pub fn compress_with_config_model_recovery_passthrough(
         frozen_input_tokens: outcome.frozen_input_tokens,
         stages: outcome.stages,
         output_shaped: config.output_control || config.output_compact_code,
+    })
+}
+
+/// Result of a stateful compression run including per-block compression provenance for `memo`.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct StatefulCompressResult {
+    pub result: CompressResult,
+    pub block_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
+}
+
+/// Internal stateful entrypoint carrying `live_tail_start`, prior-turn block provenance, and a
+/// [`session::SessionLookup`] host hook without changing public FFI/WASM signatures.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn compress_with_session(
+    input: &str,
+    provider: Option<ProviderKind>,
+    config: &config::DenseConfig,
+    model_override: Option<&str>,
+    live_tail_start: Option<usize>,
+    prior_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
+    toolout_passthrough: Vec<String>,
+    session: &mut dyn session::SessionLookup,
+) -> Result<StatefulCompressResult> {
+    let value: Value = serde_json::from_str(input).context("request body is not valid JSON")?;
+    let kind = match provider {
+        Some(k) => k,
+        None => provider::detect(&value).context(
+            "could not auto-detect provider from request shape; pass --provider openai|anthropic",
+        )?,
+    };
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let counter = tokenizer::counter_for(kind, model.as_deref())?;
+    let adapter = provider::for_kind(kind);
+    let mut req = Request::from_value(kind, value);
+    req.set_model_hint(model_override);
+    req.set_live_tail_start(live_tail_start);
+    req.set_prior_provenance(prior_provenance);
+    req.set_toolout_passthrough(toolout_passthrough);
+
+    let routed;
+    let config = if config.auto {
+        routed = config::DenseConfig::preset(route(&req, adapter.as_ref()))
+            .unwrap_or_else(config::DenseConfig::lossless);
+        &routed
+    } else {
+        config
+    };
+    req.set_rtk_passthrough(config.assume_rtk_shell, config.rtk_passthrough_max_tokens);
+
+    // Admit recoverable handles ONLY when the host declares recall capability (`McpTool` or
+    // `CliBash`), ensuring read-only subagents (`RecallCapability::None`) receive zero handles.
+    if session.route_context().recall_cap != session::RecallCapability::None {
+        let idx = ir::ToolInvocationIndex::from_request(&req);
+        let session_id = session.route_context().session_id.clone();
+        let mut hints = BTreeMap::new();
+        for rec in idx.results() {
+            if let Some(start) = live_tail_start
+                && rec.turn_index < start
+            {
+                continue;
+            }
+            if rec.is_error {
+                continue;
+            }
+            let Some(raw) = req.get_str(&rec.pointer) else {
+                continue;
+            };
+            if idx.origin_class(
+                &rec.pointer,
+                raw,
+                config.assume_rtk_shell,
+                config.rtk_passthrough_max_tokens,
+            ) == ir::OriginClass::InternalRecall
+            {
+                continue;
+            }
+            let target_hint = rec
+                .invocation
+                .as_ref()
+                .and_then(|i| i.target_key.as_ref())
+                .map(|k| match k {
+                    ir::TargetKey::FileRead { canonical_path, .. } => canonical_path.clone(),
+                    ir::TargetKey::IdempotentTool { tool_name, .. } => tool_name.clone(),
+                });
+            let meta = session::RecoverableMeta {
+                session_id: session_id.clone(),
+                tool_use_id: rec.call_id.clone().unwrap_or_default(),
+                target_hint,
+            };
+            if let Some(handle) = session.store_recoverable(meta, std::sync::Arc::from(raw)) {
+                hints.insert(rec.pointer.clone(), handle);
+            }
+        }
+        req.set_recovery_hints(hints);
+    }
+
+    let stages = stages_for(kind, config);
+    let outcome = pipeline::run_gated(
+        &mut req,
+        adapter.as_ref(),
+        counter.as_ref(),
+        &stages,
+        config.quality_gate,
+    );
+    let block_provenance = req.block_provenance().clone();
+
+    Ok(StatefulCompressResult {
+        result: CompressResult {
+            request_json: req.to_json_string()?,
+            plan: outcome.plan,
+            provider: kind,
+            model,
+            tokenizer_label: counter.label().to_string(),
+            tokenizer_exact: counter.is_exact(),
+            input_tokens_before: outcome.input_tokens_before,
+            input_tokens_after: outcome.input_tokens_after,
+            frozen_input_tokens: outcome.frozen_input_tokens,
+            stages: outcome.stages,
+            output_shaped: config.output_control || config.output_compact_code,
+        },
+        block_provenance,
     })
 }
 

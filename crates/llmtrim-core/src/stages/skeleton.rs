@@ -704,6 +704,9 @@ fn apply_tiers(
     tiers: &std::collections::HashMap<(usize, usize, usize), Tier>,
 ) {
     for (ptr_idx, ptr) in pointers.iter().enumerate() {
+        if req.is_dedup_exempt(ptr) {
+            continue;
+        }
         let Some(s) = req.get_str(ptr).map(str::to_string) else {
             continue;
         };
@@ -741,8 +744,25 @@ fn apply_tiers(
         });
         if rewritten != s {
             req.set(ptr, serde_json::Value::String(rewritten.into_owned()));
+            if let Some((turn_idx, block_idx)) = pointer_turn_block(ptr) {
+                req.record_block_provenance(
+                    turn_idx,
+                    block_idx,
+                    crate::session::BlockProvenance::Skeleton,
+                );
+            }
         }
     }
+}
+
+fn pointer_turn_block(ptr: &str) -> Option<(usize, u32)> {
+    let turn = crate::provider::turn_index(ptr)?;
+    let block = ptr
+        .split('/')
+        .nth(4)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((turn, block))
 }
 
 /// Rewrite every fenced code block across the request's content text segments,
@@ -755,6 +775,9 @@ fn rewrite_fenced_code(
     f: impl Fn(&str, &LangCfg) -> String,
 ) {
     for ptr in crate::cache_zone::compressible_pointers(req, provider) {
+        if req.is_dedup_exempt(&ptr) {
+            continue;
+        }
         let Some(s) = req.get_str(&ptr).map(str::to_string) else {
             continue;
         };
@@ -770,6 +793,13 @@ fn rewrite_fenced_code(
         });
         if rewritten != s {
             req.set(&ptr, serde_json::Value::String(rewritten.into_owned()));
+            if let Some((turn_idx, block_idx)) = pointer_turn_block(&ptr) {
+                req.record_block_provenance(
+                    turn_idx,
+                    block_idx,
+                    crate::session::BlockProvenance::Skeleton,
+                );
+            }
         }
     }
 }

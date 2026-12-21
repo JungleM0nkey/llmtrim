@@ -147,6 +147,20 @@ pub struct DenseConfig {
     /// Stage T — tool-output compression: window logs / diffs / grep output coming back
     /// from tools (the agent read path). Lossy; off by default.
     pub toolout: bool,
+    /// Cross-turn in-context deduplication and single-hop Myers unified diffs on `LiveTail`
+    /// tool results (`stages::dedup_delta`). Off in `safe`/`lossless`, on in `agent`.
+    pub dedup_delta: bool,
+    /// Minimum raw tokens before Rule B emits a unified diff (`stages::dedup_delta`).
+    pub dedup_delta_min_tokens: usize,
+    /// Maximum `delta_tokens / raw_tokens` ratio allowed for Rule B unified diffs.
+    pub dedup_delta_max_diff_ratio: f32,
+    /// Context lines included around each Myers unified diff hunk.
+    pub dedup_delta_context_lines: usize,
+    /// Treat compact shell outputs under `rtk_passthrough_max_tokens` as `PreCompactedShell`
+    /// so `toolout` skips lossy middle-clipping on transparent `rtk` PreToolUse hook outputs.
+    pub assume_rtk_shell: bool,
+    /// Maximum estimated tokens for compact shell passthrough when `assume_rtk_shell = true`.
+    pub rtk_passthrough_max_tokens: usize,
     /// Stage T — upper bound on lines kept per tool-output segment (adaptive-budget cap).
     pub toolout_max_lines: usize,
     /// Stage T — skip tool-output segments shorter than this many lines.
@@ -264,6 +278,12 @@ impl DenseConfig {
             tool_minify_schema: false,
             tool_max_desc_chars: 300,
             toolout: false,
+            dedup_delta: false,
+            dedup_delta_min_tokens: 300,
+            dedup_delta_max_diff_ratio: 0.45,
+            dedup_delta_context_lines: 3,
+            assume_rtk_shell: false,
+            rtk_passthrough_max_tokens: 1200,
             toolout_max_lines: 40,
             toolout_min_lines: 20,
             toolout_template: true,
@@ -411,6 +431,7 @@ impl DenseConfig {
                 // it rides with description trimming — pure win on the tool block agents resend.
                 c.tool_minify_schema = true;
                 c.cache = true;
+                c.dedup_delta = true;
                 c.toolout = true; // window log/diff/grep tool results (the agent read path)
                 c.serialize_flatten = true; // dot-flatten nested tool-result JSON
                 c.serialize_buckets = true; // bucket heterogeneous record arrays

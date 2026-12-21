@@ -81,11 +81,13 @@
 //! call. It is size-capped (LRU/generation eviction) so memory stays bounded on a long-running
 //! daemon.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use serde_json::Value;
+
+use crate::session::BlockProvenance;
 
 /// Default capacity (number of memoized message-prefix entries). One agent conversation of
 /// `n` turns contributes ~`n` entries; a few thousand covers many concurrent conversations
@@ -135,6 +137,51 @@ impl PrefixHasher {
     }
 }
 
+#[derive(Debug, Clone)]
+struct MemoEntry {
+    value: Value,
+    provenance: BTreeMap<u32, BlockProvenance>,
+    emitted_handles: Vec<String>,
+}
+
+impl MemoEntry {
+    fn from_value(value: Value) -> Self {
+        let emitted_handles = extract_recall_handles(&value);
+        let provenance = infer_item_provenance(&value);
+        Self {
+            value,
+            provenance,
+            emitted_handles,
+        }
+    }
+
+    fn with_provenance(value: Value, mut provenance: BTreeMap<u32, BlockProvenance>) -> Self {
+        let inferred = infer_item_provenance(&value);
+        for (idx, prov) in inferred {
+            provenance.entry(idx).or_insert(prov);
+        }
+        let emitted_handles = extract_recall_handles(&value);
+        Self {
+            value,
+            provenance,
+            emitted_handles,
+        }
+    }
+}
+
+/// Pre-pipeline inspection of an incoming request against the turn memo.
+///
+/// Lets stateful stages (`dedup_delta`, `ccr`) know `live_tail_start` (`FrozenPrefix` =
+/// `0..live_tail_start`, `LiveTail` = `live_tail_start..len`), prior-turn per-block compression
+/// provenance (including AST-skeletonized blocks), and recall handles referenced by frozen
+/// messages so the host can touch pins in `O(handles)` without scanning frozen text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrefixInspection {
+    pub live_tail_start: usize,
+    pub provenance: BTreeMap<(usize, u32), BlockProvenance>,
+    pub emitted_handles: Vec<String>,
+}
+
 /// In-memory, size-capped map: original-message-prefix fingerprint → the compressed conversation
 /// item llmtrim emitted for that message. Generation-evicted: when the live map reaches `2×`
 /// cap it is demoted to a victim cache and a fresh map starts, bounding memory at ~`2×` cap
@@ -147,10 +194,10 @@ pub struct Memo {
 
 #[derive(Default)]
 struct Store {
-    live: HashMap<PrefixHash, Value>,
+    live: HashMap<PrefixHash, MemoEntry>,
     /// The previous generation, consulted on a miss and promoted-from on a hit. Dropped
     /// wholesale when `live` rolls over again — this is the eviction.
-    prev: HashMap<PrefixHash, Value>,
+    prev: HashMap<PrefixHash, MemoEntry>,
 }
 
 impl Memo {
@@ -163,9 +210,9 @@ impl Memo {
         }
     }
 
-    /// Look up a prefix fingerprint; promotes a victim-generation hit back into the live map.
+    /// Look up a prefix entry; promotes a victim-generation hit back into the live map.
     /// `None` on a cold prefix (the common first-turn case → full stateless compression).
-    fn get(&self, key: PrefixHash) -> Option<Value> {
+    fn get_entry(&self, key: PrefixHash) -> Option<MemoEntry> {
         let mut store = self.inner.lock().ok()?;
         if let Some(v) = store.live.get(&key) {
             return Some(v.clone());
@@ -177,11 +224,15 @@ impl Memo {
         None
     }
 
+    fn get(&self, key: PrefixHash) -> Option<Value> {
+        self.get_entry(key).map(|e| e.value)
+    }
+
     /// Record a prefix fingerprint → its compressed conversation item. **First write wins:**
     /// once a prefix has been forwarded, later turns must not overwrite it with a divergent
     /// compression (e.g. when a freeze was discarded by the token gate and a fresh body was
     /// selected). Rolls a new generation (and drops the oldest) once the live map fills.
-    fn put(&self, key: PrefixHash, content: Value) {
+    fn put_entry(&self, key: PrefixHash, entry: MemoEntry) {
         if self.cap == 0 {
             return;
         }
@@ -201,7 +252,11 @@ impl Memo {
             let full = std::mem::take(&mut store.live);
             store.prev = full;
         }
-        store.live.insert(key, content);
+        store.live.insert(key, entry);
+    }
+
+    fn put(&self, key: PrefixHash, content: Value) {
+        self.put_entry(key, MemoEntry::from_value(content));
     }
 
     /// Number of distinct prefixes currently retained (live ∪ victim). For tests/observability.
@@ -327,13 +382,163 @@ struct PrefixPlan<'a> {
     /// The conversation array key in the compressed output (`messages` / `input` / `contents`).
     key: &'static str,
     /// Sticky top-level envelope fields (not in the conversation array) that llmtrim may
-    /// reshape — primarily Responses `instructions` and `tools`. Keyed by conversation
-    /// identity so a freeze restores them with the prefix; without this, output-control
-    /// appends mid-session and busts the provider cache at byte 0 even when history is frozen.
+    /// reshape — `instructions` and `system`. Keyed by conversation identity so a freeze restores
+    /// them with the prefix.
     envelope_key: Option<PrefixHash>,
+    /// Tool-list memo key derived from `(salt, original["tools"])` independently of Turn 1 so
+    /// steady-state `tools[]` stays byte-identical across turns while mid-session dynamic
+    /// `tool_reference` additions never get overwritten by Turn 1's stale tool list.
+    tools_key: Option<PrefixHash>,
     /// Original conversation messages (same indices as `entries`). Replay overlays this
     /// request's `cache_control` onto stored semantic content from these values.
     original_msgs: &'a [Value],
+}
+
+/// Extract opaque 256-bit recall handles (`r_<43-base64url>`) from all string leaves in `v`.
+fn extract_recall_handles(v: &Value) -> Vec<String> {
+    fn scan_str(s: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i + 45 <= bytes.len() {
+            if bytes[i] == b'r'
+                && bytes[i + 1] == b'_'
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                let cand = &bytes[i + 2..i + 45];
+                let end_ok = i + 45 == bytes.len()
+                    || !(bytes[i + 45].is_ascii_alphanumeric()
+                        || bytes[i + 45] == b'-'
+                        || bytes[i + 45] == b'_');
+                if end_ok
+                    && cand
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+                {
+                    let handle = &s[i..i + 45];
+                    if seen.insert(handle.to_string()) {
+                        out.push(handle.to_string());
+                    }
+                    i += 45;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn walk(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => scan_str(s, seen, out),
+            Value::Array(a) => {
+                for item in a {
+                    walk(item, seen, out);
+                }
+            }
+            Value::Object(m) => {
+                for val in m.values() {
+                    walk(val, seen, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    walk(v, &mut seen, &mut out);
+    out
+}
+
+/// Infer per-block compression provenance from emitted llmtrim markers in a stored item.
+fn infer_text_provenance(s: &str) -> Option<BlockProvenance> {
+    let trimmed = s.trim_start();
+    if trimmed.starts_with("[llmtrim:dedup]") {
+        Some(BlockProvenance::Dedup)
+    } else if trimmed.starts_with("[llmtrim:delta") {
+        Some(BlockProvenance::Delta)
+    } else if trimmed.starts_with("[llmtrim:ccr") {
+        Some(BlockProvenance::Ccr)
+    } else if trimmed.starts_with("[llmtrim: showing ")
+        || s.contains("[llmtrim: full output: llmtrim recall ")
+    {
+        Some(BlockProvenance::Toolout)
+    } else {
+        None
+    }
+}
+
+fn infer_item_provenance(item: &Value) -> BTreeMap<u32, BlockProvenance> {
+    let mut out = BTreeMap::new();
+    if let Some(s) = item.get("content").and_then(Value::as_str) {
+        if let Some(p) = infer_text_provenance(s) {
+            out.insert(0, p);
+        }
+    } else if let Some(arr) = item.get("content").and_then(Value::as_array) {
+        for (idx, block) in arr.iter().enumerate() {
+            let text = block
+                .get("content")
+                .and_then(Value::as_str)
+                .or_else(|| block.get("text").and_then(Value::as_str));
+            if let Some(p) = text.and_then(infer_text_provenance) {
+                out.insert(idx as u32, p);
+            }
+        }
+    } else if let Some(s) = item.get("output").and_then(Value::as_str) {
+        if let Some(p) = infer_text_provenance(s) {
+            out.insert(0, p);
+        }
+    } else if let Some(parts) = item.get("parts").and_then(Value::as_array) {
+        for (idx, part) in parts.iter().enumerate() {
+            let text = part.get("text").and_then(Value::as_str).or_else(|| {
+                part.pointer("/functionResponse/response/output")
+                    .and_then(Value::as_str)
+            });
+            if let Some(p) = text.and_then(infer_text_provenance) {
+                out.insert(idx as u32, p);
+            }
+        }
+    }
+    out
+}
+
+fn tools_hash_key(salt: &[u8], original: &Value) -> Option<PrefixHash> {
+    let tools = original.get("tools")?;
+    let mut h = PrefixHasher::new(salt);
+    h.push(b"tools|");
+    Some(h.push(&message_bytes(tools)))
+}
+
+/// Inspect the longest already-memoized prefix of `original` BEFORE running compression stages.
+///
+/// Returns `live_tail_start` (`FrozenPrefix = 0..live_tail_start`, `LiveTail = live_tail_start..`),
+/// prior per-block compression provenance, and deduplicated recall handles emitted in frozen
+/// turns so the host can touch active pins in `O(handles)` time.
+pub fn inspect_prefix(memo: &Memo, salt: &[u8], original: &Value) -> PrefixInspection {
+    if memo.cap == 0 {
+        return PrefixInspection::default();
+    }
+    let Some((_, orig_msgs)) = conversation(original) else {
+        return PrefixInspection::default();
+    };
+    let mut hasher = PrefixHasher::new(salt);
+    let mut inspection = PrefixInspection::default();
+    let mut seen_handles = HashSet::new();
+    for (idx, orig) in orig_msgs.iter().enumerate() {
+        let h = hasher.push(&message_bytes(orig));
+        let Some(entry) = memo.get_entry(h) else {
+            break;
+        };
+        inspection.live_tail_start = idx + 1;
+        for (block_idx, prov) in entry.provenance {
+            inspection.provenance.insert((idx, block_idx), prov);
+        }
+        for handle in entry.emitted_handles {
+            if seen_handles.insert(handle.clone()) {
+                inspection.emitted_handles.push(handle);
+            }
+        }
+    }
+    inspection
 }
 
 /// Build the [`PrefixPlan`] linking each original message to the compressed item at its
@@ -389,11 +594,13 @@ fn plan<'a>(salt: &[u8], original: &'a Value, compressed: &Value) -> Option<Pref
         eh.push(b"envelope|");
         eh.push(&message_bytes(first))
     });
+    let tools_key = tools_hash_key(salt, original);
     Some(PrefixPlan {
         entries,
         offset,
         key,
         envelope_key,
+        tools_key,
         original_msgs: orig_msgs.as_slice(),
     })
 }
@@ -445,16 +652,19 @@ pub fn replay(memo: &Memo, salt: &[u8], original: &Value, compressed: &mut Value
                 *slot = replay_with_current_ephemeral_fields(&stored, current);
             }
         }
-        // Restore sticky envelope (instructions/tools/system) from the first forward of
-        // this conversation. Output-control and tool_trim are deterministic *per request*
-        // but still produce different top-level bytes across turns (e.g. first-turn-only
-        // directives); without this the history freeze is wasted at the prompt head.
+        // Restore sticky envelope (instructions/system) from the first forward of this
+        // conversation. `tools` is keyed separately by `(salt, hash(original["tools"]))` so
+        // steady-state tool lists stay frozen while mid-session dynamic `tool_reference`
+        // additions are never overwritten by Turn 1's stale list.
         if let Some(ek) = plan.envelope_key
             && let Some(env) = memo.get(ek)
             && let Some(obj) = env.as_object()
             && let Some(root) = compressed.as_object_mut()
         {
             for (k, v) in obj {
+                if k == "tools" {
+                    continue;
+                }
                 let current = original.get(k).or_else(|| root.get(k)).cloned();
                 let replayed = current
                     .as_ref()
@@ -463,12 +673,35 @@ pub fn replay(memo: &Memo, salt: &[u8], original: &Value, compressed: &mut Value
                 root.insert(k.clone(), replayed);
             }
         }
+        if let Some(tk) = plan.tools_key
+            && let Some(stored_tools) = memo.get(tk)
+            && let Some(root) = compressed.as_object_mut()
+        {
+            let current = original.get("tools").or_else(|| root.get("tools")).cloned();
+            let replayed = current
+                .as_ref()
+                .map(|current| replay_with_current_ephemeral_fields(&stored_tools, current))
+                .unwrap_or_else(|| strip_ephemeral_fields(&stored_tools));
+            root.insert("tools".into(), replayed);
+        }
     }
     reused_count
 }
 
 /// Record exactly the conversation items that the caller selected for forwarding.
 pub fn record(memo: &Memo, salt: &[u8], original: &Value, forwarded: &Value) {
+    record_with_provenance(memo, salt, original, forwarded, &BTreeMap::new());
+}
+
+/// Record selected conversation items alongside explicit per-block compression provenance
+/// (for stages such as `skeleton` that do not emit `[llmtrim:...]` text prefixes).
+pub fn record_with_provenance(
+    memo: &Memo,
+    salt: &[u8],
+    original: &Value,
+    forwarded: &Value,
+    provenance: &BTreeMap<(usize, u32), BlockProvenance>,
+) {
     if memo.cap == 0 {
         return;
     }
@@ -484,7 +717,11 @@ pub fn record(memo: &Memo, salt: &[u8], original: &Value, forwarded: &Value) {
             .and_then(|a| a.get(idx + plan.offset))
             .cloned()
             .unwrap_or(fresh_item);
-        memo.put(h, to_store);
+        let msg_prov: BTreeMap<u32, BlockProvenance> = provenance
+            .range((idx, 0)..=(idx, u32::MAX))
+            .map(|(&(_, b), &p)| (b, p))
+            .collect();
+        memo.put_entry(h, MemoEntry::with_provenance(to_store, msg_prov));
     }
     if let Some(ek) = plan.envelope_key {
         // Rebuild envelope from the *forwarded* body (post-gates), first-write-wins via put.
@@ -492,15 +729,17 @@ pub fn record(memo: &Memo, salt: &[u8], original: &Value, forwarded: &Value) {
         if let Some(v) = forwarded.get("instructions") {
             env.insert("instructions".into(), v.clone());
         }
-        if let Some(v) = forwarded.get("tools") {
-            env.insert("tools".into(), v.clone());
-        }
         if let Some(v) = forwarded.get("system") {
             env.insert("system".into(), v.clone());
         }
         if !env.is_empty() {
             memo.put(ek, Value::Object(env));
         }
+    }
+    if let Some(tk) = plan.tools_key
+        && let Some(v) = forwarded.get("tools")
+    {
+        memo.put(tk, v.clone());
     }
 }
 
