@@ -1143,7 +1143,7 @@ pub fn from_runtime(config: &llmtrim_core::config::RuntimeConfig) -> SharedStore
             .unwrap_or(DEFAULT_MAX_ENTRIES),
         max_bytes: config
             .first_arrival_recall_max_bytes
-            .unwrap_or(DEFAULT_MAX_BYTES),
+            .unwrap_or(DEFAULT_V1_1_MAX_BYTES),
         max_entry_bytes: config
             .first_arrival_recall_max_entry_bytes
             .unwrap_or(DEFAULT_MAX_ENTRY_BYTES)
@@ -2032,6 +2032,14 @@ mod tests {
         assert!(s.get(&b).is_ok());
         assert!(s.get(&c).is_ok());
         assert!(s.get(&d).is_ok());
+    }
+
+    #[test]
+    fn from_runtime_defaults_to_v1_1_256_mib_budget() {
+        let cfg = llmtrim_core::config::RuntimeConfig::default();
+        let store = from_runtime(&cfg);
+        assert_eq!(store.limits.max_bytes, DEFAULT_V1_1_MAX_BYTES);
+        assert_eq!(Limits::default().max_bytes, DEFAULT_MAX_BYTES);
     }
 
     #[cfg(any(feature = "intercept", feature = "mcp"))]

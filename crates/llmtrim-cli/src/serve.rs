@@ -356,169 +356,28 @@ mod imp {
     }
 
     /// Deterministic 64-bit FNV-1a hasher (fixed seed across processes and runs) for incoming
-    /// request retry dedup and canonical toolset hashing.
-    struct Fnv1a64(u64);
-
-    impl Fnv1a64 {
-        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-        const PRIME: u64 = 0x0100_0000_01b3;
-
-        fn new() -> Self {
-            Self(Self::OFFSET_BASIS)
-        }
-
-        fn update(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.0 ^= u64::from(b);
-                self.0 = self.0.wrapping_mul(Self::PRIME);
-            }
-        }
-
-        fn update_len_prefixed(&mut self, bytes: &[u8]) {
-            self.update(&(bytes.len() as u64).to_le_bytes());
-            self.update(bytes);
-        }
-
-        fn finish(self) -> u64 {
-            self.0
-        }
-    }
-
-    /// Deterministic hash of the raw **incoming** request bytes (before compression and before
-    /// CSPRNG recall-handle admission, so retries with fresh `r_...` handles still match).
+    /// request retry dedup.
     fn hash_incoming_request(raw_bytes: &[u8]) -> u64 {
-        let mut h = Fnv1a64::new();
-        h.update(raw_bytes);
-        h.finish()
-    }
-
-    /// Recursively hash a JSON value in canonical key-sorted order, ignoring `cache_control`.
-    fn hash_canonical_json_no_cache_control(v: &Value, h: &mut Fnv1a64) {
-        match v {
-            Value::Null => h.update(b"N"),
-            Value::Bool(b) => h.update(if *b { b"T" } else { b"F" }),
-            Value::Number(n) => {
-                h.update(b"#");
-                h.update_len_prefixed(n.to_string().as_bytes());
-            }
-            Value::String(s) => {
-                h.update(b"S");
-                h.update_len_prefixed(s.as_bytes());
-            }
-            Value::Array(arr) => {
-                h.update(b"[");
-                h.update(&(arr.len() as u64).to_le_bytes());
-                for item in arr {
-                    hash_canonical_json_no_cache_control(item, h);
-                }
-            }
-            Value::Object(map) => {
-                let mut entries: Vec<(&str, &Value)> = map
-                    .iter()
-                    .filter(|(k, _)| k.as_str() != "cache_control")
-                    .map(|(k, val)| (k.as_str(), val))
-                    .collect();
-                entries.sort_unstable_by_key(|(k, _)| *k);
-                h.update(b"{");
-                h.update(&(entries.len() as u64).to_le_bytes());
-                for (k, val) in entries {
-                    h.update_len_prefixed(k.as_bytes());
-                    hash_canonical_json_no_cache_control(val, h);
-                }
-            }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in raw_bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
         }
+        h
     }
 
-    /// Canonical deterministic hash of `(name, schema)` across `request["tools"]`, ignoring
-    /// ephemeral `cache_control` markers. Returns `0` when no tools are present.
-    fn full_toolset_hash(tools: Option<&Value>) -> u64 {
+    /// Canonical deterministic hash of `(name, schema)` across `request["tools"]` delegating
+    /// to `llmtrim_core::stages::tool_stub::full_toolset_hash`. Returns `0` when no tools are
+    /// present (and maps a zero digest on non-empty tools to `1` so `0` stays the empty sentinel).
+    fn compute_toolset_hash(tools: Option<&Value>) -> u64 {
         let Some(arr) = tools.and_then(Value::as_array) else {
             return 0;
         };
         if arr.is_empty() {
             return 0;
         }
-        let mut h = Fnv1a64::new();
-        let mut count = 0u64;
-        for tool in arr {
-            if let Some(decls) = tool
-                .get("functionDeclarations")
-                .and_then(Value::as_array)
-            {
-                for decl in decls {
-                    let name = decl.get("name").and_then(Value::as_str).unwrap_or("");
-                    let schema = decl.get("parameters").unwrap_or(&Value::Null);
-                    h.update_len_prefixed(name.as_bytes());
-                    hash_canonical_json_no_cache_control(schema, &mut h);
-                    count += 1;
-                }
-            } else if let Some(func) = tool.get("function").filter(|v| v.is_object()) {
-                let name = func.get("name").and_then(Value::as_str).unwrap_or("");
-                let schema = func
-                    .get("parameters")
-                    .or_else(|| func.get("input_schema"))
-                    .unwrap_or(&Value::Null);
-                h.update_len_prefixed(name.as_bytes());
-                hash_canonical_json_no_cache_control(schema, &mut h);
-                count += 1;
-            } else {
-                let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-                let schema = tool
-                    .get("input_schema")
-                    .or_else(|| tool.get("parameters"))
-                    .unwrap_or(&Value::Null);
-                h.update_len_prefixed(name.as_bytes());
-                hash_canonical_json_no_cache_control(schema, &mut h);
-                count += 1;
-            }
-        }
-        if count == 0 {
-            return 0;
-        }
-        let digest = h.finish();
+        let digest = llmtrim_core::stages::tool_stub::full_toolset_hash(arr);
         if digest == 0 { 1 } else { digest }
-    }
-
-    /// Extract raw `(key, schema_json)` pairs from `request["tools"]` so `RecallStore` can serve
-    /// `DESCRIBE` IPC queries by either `<toolset_hash>:<name>` or bare `<name>`.
-    fn extract_tool_schemas_for_store(value: &Value, toolset_hash: u64) -> Vec<(String, String)> {
-        let Some(arr) = value.get("tools").and_then(Value::as_array) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let mut push_entry = |name: &str, schema_val: &Value| {
-            let trimmed = name.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            if let Ok(json) = serde_json::to_string(schema_val) {
-                let key = if toolset_hash != 0 {
-                    format!("{toolset_hash:016x}:{trimmed}")
-                } else {
-                    trimmed.to_string()
-                };
-                out.push((key, json));
-            }
-        };
-        for tool in arr {
-            if let Some(decls) = tool
-                .get("functionDeclarations")
-                .and_then(Value::as_array)
-            {
-                for decl in decls {
-                    if let Some(name) = decl.get("name").and_then(Value::as_str) {
-                        push_entry(name, decl);
-                    }
-                }
-            } else if let Some(func) = tool.get("function").filter(|v| v.is_object()) {
-                if let Some(name) = func.get("name").and_then(Value::as_str) {
-                    push_entry(name, tool);
-                }
-            } else if let Some(name) = tool.get("name").and_then(Value::as_str) {
-                push_entry(name, tool);
-            }
-        }
-        out
     }
 
     const TOOL_STUB_BREAKER_TTL: Duration = Duration::from_secs(30 * 60);
@@ -867,7 +726,7 @@ mod imp {
             effective_model,
             hint.request_route.as_ref(),
         );
-        let toolset_hash = full_toolset_hash(value.get("tools"));
+        let toolset_hash = compute_toolset_hash(value.get("tools"));
         let tool_stub_circuit_open = hint
             .tool_stub_breaker
             .as_ref()
@@ -907,12 +766,14 @@ mod imp {
         out
     }
 
-    /// Holds raw retry/failover buffers and the deferred memo commit across an SSE `200 OK`
-    /// stream until the first content frame commits (never dropping buffers on raw HTTP `200 OK`
-    /// headers while pre-commit SSE error frames can still arrive).
+    /// Holds raw retry/failover buffers, deferred memo commit, and uncommitted recall handles
+    /// across an SSE `200 OK` stream until the first content frame commits (never dropping
+    /// buffers on raw HTTP `200 OK` headers while pre-commit SSE error frames can still arrive).
     struct PreCommitState {
         memo: Arc<Memo>,
         deferred_memo: Option<DeferredMemoCommit>,
+        recall: Option<crate::recall::SharedStore>,
+        committed_recall_handles: Vec<String>,
         original: Option<OriginalRequest>,
         fallback: Option<FallbackInfo>,
         reroute_replay: Option<RerouteReplay>,
@@ -945,6 +806,16 @@ mod imp {
             self.seen.shrink_to_fit();
         }
 
+        fn rollback_recall_handles(&mut self) {
+            if let Some(ref recall) = self.recall {
+                for handle in self.committed_recall_handles.drain(..) {
+                    recall.rollback(&handle);
+                }
+            } else {
+                self.committed_recall_handles.clear();
+            }
+        }
+
         fn observe_chunk(&mut self, chunk: &[u8]) {
             if self.committed || self.failed_pre_commit {
                 return;
@@ -956,6 +827,7 @@ mod imp {
             if is_sub_fallback_body(&self.seen) {
                 self.failed_pre_commit = true;
                 self.deferred_memo = None;
+                self.rollback_recall_handles();
                 return;
             }
             if sse_provider_committed_content(self.provider, &self.seen) {
@@ -963,7 +835,16 @@ mod imp {
                 if let Some(m) = self.deferred_memo.take() {
                     m.commit(&self.memo);
                 }
+                self.committed_recall_handles.clear();
                 self.release_buffers();
+            }
+        }
+    }
+
+    impl Drop for PreCommitState {
+        fn drop(&mut self) {
+            if !self.committed {
+                self.rollback_recall_handles();
             }
         }
     }
@@ -971,7 +852,6 @@ mod imp {
     /// Input-side data for a compressed request, held between `handle_request` and
     /// `handle_response` (the handler is cloned per request, so this is per request/response
     /// pair) so the response can attach the measured output tokens.
-    #[derive(Clone)]
     struct Pending {
         provider: ProviderKind,
         model: Option<String>,
@@ -1019,13 +899,71 @@ mod imp {
         tool_stub_ran: bool,
         /// Deferred memo commit applied only once the upstream commits content / 2xx.
         deferred_memo: Option<DeferredMemoCommit>,
+        /// Recall store and surviving admitted handle IDs whose commitment is deferred until
+        /// upstream commits content (rolled back on drop/failure so pin budget & rerun
+        /// fingerprints never leak).
+        recall: Option<crate::recall::SharedStore>,
+        committed_recall_handles: Vec<String>,
         /// Per-stage v1.1 savings to attribute on committed 2xx completion.
         stage_savings: StageSavings,
         /// Hash of the raw incoming request body for `RetryDedupRing` in `Finalize`.
         incoming_req_hash: Option<u64>,
     }
 
+    impl Clone for Pending {
+        fn clone(&self) -> Self {
+            Self {
+                provider: self.provider,
+                model: self.model.clone(),
+                tokenizer: self.tokenizer.clone(),
+                exact: self.exact,
+                input_before: self.input_before,
+                input_after: self.input_after,
+                compress_micros: self.compress_micros,
+                plan: self.plan.clone(),
+                original: self.original.clone(),
+                output_shaped: self.output_shaped,
+                frozen_input_tokens: self.frozen_input_tokens,
+                breakdown: self.breakdown.clone(),
+                reroute: self.reroute.clone(),
+                fallback: self.fallback.clone(),
+                compact: self.compact.clone(),
+                effective_backend: self.effective_backend,
+                toolset_hash: self.toolset_hash,
+                tool_stub_ran: self.tool_stub_ran,
+                deferred_memo: self.deferred_memo.clone(),
+                recall: None,
+                // Rollback ownership stays exclusively with the original `Pending`.
+                committed_recall_handles: Vec::new(),
+                stage_savings: self.stage_savings,
+                incoming_req_hash: self.incoming_req_hash,
+            }
+        }
+    }
+
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            self.rollback_recall_handles();
+        }
+    }
+
     impl Pending {
+        /// Keep surviving recall handles committed in `RecallStore` (clears the rollback list).
+        fn commit_recall_handles(&mut self) {
+            self.committed_recall_handles.clear();
+        }
+
+        /// Roll back every uncommitted recall handle in `RecallStore`.
+        fn rollback_recall_handles(&mut self) {
+            if let Some(ref recall) = self.recall {
+                for handle in self.committed_recall_handles.drain(..) {
+                    recall.rollback(&handle);
+                }
+            } else {
+                self.committed_recall_handles.clear();
+            }
+        }
+
         /// Drop raw HTTP 400 / failover retry buffers once the upstream has committed content
         /// (or immediately on non-streaming `200 OK`).
         fn release_retry_buffers(&mut self) {
@@ -1036,13 +974,15 @@ mod imp {
             }
         }
 
-        /// Move raw retry buffers and deferred memo commit into a [`PreCommitState`] for SSE
-        /// streams that have not yet seen a committed content frame.
+        /// Move raw retry buffers, deferred memo commit, and uncommitted recall handles into a
+        /// [`PreCommitState`] for SSE streams that have not yet seen a committed content frame.
         fn take_pre_commit_state(&mut self, memo: Arc<Memo>) -> PreCommitState {
             let reroute_replay = self.reroute.as_mut().and_then(|r| r.replay.take());
             PreCommitState {
                 memo,
                 deferred_memo: self.deferred_memo.take(),
+                recall: self.recall.take(),
+                committed_recall_handles: std::mem::take(&mut self.committed_recall_handles),
                 original: self.original.take(),
                 fallback: self.fallback.take(),
                 reroute_replay,
@@ -1810,11 +1750,11 @@ mod imp {
         cache_write: Option<i64>,
     }
 
-    fn record_from(p: Pending, usage: ResponseUsage) -> Record {
+    fn record_from(mut p: Pending, usage: ResponseUsage) -> Record {
         Record {
             provider: p.provider.as_str().to_string(),
-            model: p.model,
-            tokenizer: p.tokenizer,
+            model: p.model.take(),
+            tokenizer: std::mem::take(&mut p.tokenizer),
             exact: p.exact,
             input_before: p.input_before,
             input_after: p.input_after,
@@ -2832,6 +2772,7 @@ mod imp {
                             pending.output_shaped = false;
                             pending.stage_savings = StageSavings::default();
                             pending.deferred_memo = None;
+                            pending.rollback_recall_handles();
                             pending.release_retry_buffers();
                             note_session_accepted(&pending);
                             let _finalize = Finalize::new(
@@ -3276,7 +3217,7 @@ mod imp {
                     provider,
                     model_override.as_deref(),
                     &memo,
-                    recall.as_deref(),
+                    recall.as_ref(),
                     cc_session_id,
                     &route_hint,
                 )
@@ -3550,7 +3491,7 @@ mod imp {
                         ProviderKind::Anthropic,
                         None,
                         &memo,
-                        recall.as_deref(),
+                        recall.as_ref(),
                         sid,
                         &route_hint,
                     )
@@ -3630,21 +3571,25 @@ mod imp {
                 deferred_memo,
                 stage_savings,
                 incoming_req_hash,
+                committed_recall_handles,
+                recall_store,
             ) = match compressed {
-                Some((json, pending)) => (
+                Some((json, mut pending)) => (
                     serde_json::from_str::<serde_json::Value>(&json)
                         .unwrap_or_else(|_| anthropic.clone()),
                     pending.input_before,
                     pending.input_after,
-                    pending.tokenizer,
+                    std::mem::take(&mut pending.tokenizer),
                     pending.exact,
-                    pending.breakdown,
+                    pending.breakdown.take(),
                     pending.effective_backend,
                     pending.toolset_hash,
                     pending.tool_stub_ran,
-                    pending.deferred_memo,
+                    pending.deferred_memo.take(),
                     pending.stage_savings,
                     pending.incoming_req_hash,
+                    std::mem::take(&mut pending.committed_recall_handles),
+                    pending.recall.take(),
                 ),
                 None => (
                     anthropic.clone(),
@@ -3660,11 +3605,13 @@ mod imp {
                         resolved_non_compact_model.as_deref(),
                         request_route.as_ref(),
                     ),
-                    full_toolset_hash(anthropic.get("tools")),
+                    compute_toolset_hash(anthropic.get("tools")),
                     false,
                     None,
                     StageSavings::default(),
                     Some(hash_incoming_request(&bytes)),
+                    Vec::new(),
+                    None,
                 ),
             };
             apply_sub_effort(&mut translate_value, self.sub_effort.as_deref());
@@ -3684,6 +3631,11 @@ mod imp {
             let rewrite = match crate::reroute::cliproxy::rewrite(&translate_value) {
                 Ok(r) => r,
                 Err(e) => {
+                    if let Some(ref recall) = recall_store {
+                        for handle in &committed_recall_handles {
+                            recall.rollback(handle);
+                        }
+                    }
                     return anthropic_error(502, &format!("llmtrim: {e}")).into();
                 }
             };
@@ -3769,6 +3721,8 @@ mod imp {
                 toolset_hash,
                 tool_stub_ran,
                 deferred_memo,
+                recall: recall_store,
+                committed_recall_handles,
                 stage_savings,
                 incoming_req_hash,
             });
@@ -3858,6 +3812,7 @@ mod imp {
                         pending.tool_stub_ran = false;
                         pending.stage_savings = StageSavings::default();
                         pending.deferred_memo = None;
+                        pending.rollback_recall_handles();
                         pending.release_retry_buffers();
                         return self.finish_buffered_reroute(pending, &info, raw);
                     }
@@ -4176,6 +4131,7 @@ mod imp {
                 if let Some(m) = pending.deferred_memo.take() {
                     m.commit(&self.memo);
                 }
+                pending.commit_recall_handles();
                 pending.release_retry_buffers();
             }
 
@@ -4595,6 +4551,7 @@ mod imp {
                 if let Some(m) = pending.deferred_memo.take() {
                     m.commit(&self.memo);
                 }
+                pending.commit_recall_handles();
                 pending.release_retry_buffers();
             }
 
@@ -4618,6 +4575,9 @@ mod imp {
             mut pending: Pending,
             fb: FallbackInfo,
         ) -> Response<Body> {
+            // Failover translates from the raw un-stubbed original body, so any handles
+            // admitted for the failed compressed attempt must be rolled back immediately.
+            pending.rollback_recall_handles();
             let Some(mut anthropic) = std::str::from_utf8(&fb.anthropic_body)
                 .ok()
                 .and_then(|t| serde_json::from_str::<Value>(t).ok())
@@ -4880,6 +4840,7 @@ mod imp {
             pending.output_shaped = false;
             pending.stage_savings = StageSavings::default();
             pending.deferred_memo = None;
+            pending.rollback_recall_handles();
             pending.release_retry_buffers();
             note_session_accepted(&pending);
             let _finalize = Finalize::new(
@@ -4909,8 +4870,14 @@ mod imp {
                 let raw = state.original_body.clone();
                 let sid = state.session_id.clone();
                 let model = candidate.logical_model.clone();
+                let route_hint = RouteHint {
+                    sub: Some(provider),
+                    target_model: Some(candidate.upstream_model.clone()),
+                    tool_stub_breaker: Some(self.tool_stub_breaker.clone()),
+                    ..RouteHint::default()
+                };
                 let Some((json, mut winner)) = tokio::task::spawn_blocking(move || {
-                    compress_blocking(
+                    compress_blocking_with_route(
                         &config,
                         &raw,
                         ProviderKind::Anthropic,
@@ -4918,6 +4885,7 @@ mod imp {
                         &memo,
                         None,
                         sid,
+                        &route_hint,
                     )
                 })
                 .await
@@ -5083,6 +5051,7 @@ mod imp {
                         if let Some(m) = pending.deferred_memo.take() {
                             m.commit(&self.memo);
                         }
+                        pending.commit_recall_handles();
                         pending.release_retry_buffers();
                     }
                     let _finalize = Finalize::new(
@@ -5155,6 +5124,7 @@ mod imp {
                     if let Some(m) = pending.deferred_memo.take() {
                         m.commit(&self.memo);
                     }
+                    pending.commit_recall_handles();
                     pending.release_retry_buffers();
                 }
                 let body = client_model_json(&body, &state.client_model);
@@ -5222,10 +5192,12 @@ mod imp {
                                 if let Some(m) = pending.deferred_memo.take() {
                                     m.commit(&self.memo);
                                 }
+                                pending.commit_recall_handles();
                                 pending.release_retry_buffers();
                             } else {
-                                // Quiet EOF before any content frame: do not commit memo.
+                                // Quiet EOF before any content frame: do not commit memo or recall handles.
                                 pending.deferred_memo = None;
+                                pending.rollback_recall_handles();
                                 pending.release_retry_buffers();
                             }
                             res = Response::from_parts(parts, body);
@@ -5247,6 +5219,7 @@ mod imp {
                     if let Some(m) = pending.deferred_memo.take() {
                         m.commit(&self.memo);
                     }
+                    pending.commit_recall_handles();
                     pending.release_retry_buffers();
                     res = Response::from_parts(parts, Body::from(Full::new(Bytes::from(bytes))));
                 }
@@ -5272,7 +5245,9 @@ mod imp {
                         status.as_u16()
                     );
                     // Record the fall-back honestly: the original was sent, so zero savings —
-                    // and the original carried no shaping instruction either.
+                    // and the original carried no shaping instruction either. Roll back any
+                    // recall handles admitted for the rejected compressed request.
+                    pending.rollback_recall_handles();
                     let mut rec = record_from(pending, ResponseUsage::default());
                     rec.input_after = rec.input_before;
                     rec.output_shaped = Some(false);
@@ -5507,6 +5482,44 @@ mod imp {
         }
     }
 
+    fn escape_json_pointer_token(token: &str) -> String {
+        if token.contains('~') || token.contains('/') {
+            token.replace('~', "~0").replace('/', "~1")
+        } else {
+            token.to_string()
+        }
+    }
+
+    fn collect_handle_pointers(
+        value: &Value,
+        prefix: &str,
+        surviving: &[String],
+        out: &mut Vec<(String, String)>,
+    ) {
+        match value {
+            Value::String(s) => {
+                for handle in surviving {
+                    if s.contains(handle.as_str()) {
+                        out.push((prefix.to_string(), handle.clone()));
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    let next = format!("{prefix}/{i}");
+                    collect_handle_pointers(item, &next, surviving, out);
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let next = format!("{prefix}/{}", escape_json_pointer_token(k));
+                    collect_handle_pointers(v, &next, surviving, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Rolls back every recall handle admitted during compression unless that handle actually
     /// reaches the final forwarded body. Covers parse/compression errors, token/quality gates,
     /// and net-win passthrough reverts.
@@ -5516,14 +5529,25 @@ mod imp {
     }
 
     impl SessionAdmissionGuard<'_> {
-        fn commit(&mut self, body: &str) {
+        /// Rolls back any admitted handle that did not survive into `body`, and returns
+        /// `(surviving_handles, admitted_pointer_pairs)` where each pair is
+        /// `(json_pointer_in_body, handle)` for `capture_pair` redaction.
+        fn commit(&mut self, body: &str) -> (Vec<String>, Vec<(String, String)>) {
+            let mut surviving = Vec::new();
             for handle in self.handles.drain(..) {
-                if !body.contains(&handle)
-                    && let Some(recall) = self.recall
-                {
+                if body.contains(&handle) {
+                    surviving.push(handle);
+                } else if let Some(recall) = self.recall {
                     recall.rollback(&handle);
                 }
             }
+            let mut admitted_pairs = Vec::new();
+            if !surviving.is_empty()
+                && let Ok(parsed) = serde_json::from_str::<Value>(body)
+            {
+                collect_handle_pointers(&parsed, "", &surviving, &mut admitted_pairs);
+            }
+            (surviving, admitted_pairs)
         }
     }
 
@@ -5543,7 +5567,7 @@ mod imp {
         provider: ProviderKind,
         model_override: Option<&str>,
         memo: &Memo,
-        recall: Option<&crate::recall::RecallStore>,
+        recall: Option<&crate::recall::SharedStore>,
         cc_session_id: Option<String>,
     ) -> Option<(String, Pending)> {
         compress_blocking_with_route(
@@ -5565,7 +5589,7 @@ mod imp {
         provider: ProviderKind,
         model_override: Option<&str>,
         memo: &Memo,
-        recall: Option<&crate::recall::RecallStore>,
+        recall: Option<&crate::recall::SharedStore>,
         cc_session_id: Option<String>,
         route_hint: &RouteHint,
     ) -> Option<(String, Pending)> {
@@ -5617,29 +5641,50 @@ mod imp {
             route_hint,
         );
         let effective_backend = route_ctx.backend;
+        let tool_stub_circuit_open = route_ctx.tool_stub_circuit_open;
 
         // Register raw tool schemas with the daemon recall store so `DESCRIBE` IPC can serve
-        // deferred tool schemas by `<toolset_hash>:<name>` or bare `<name>`.
-        if let Some(recall) = recall
+        // deferred tool schemas by `<toolset_hash>:<name>` or bare `<name>`, delegating to
+        // `llmtrim-core`'s single authoritative extractor.
+        if let Some(recall_store) = recall
             && value.get("tools").is_some()
         {
-            let schemas = extract_tool_schemas_for_store(&value, toolset_hash);
+            let req_for_schemas = llmtrim_core::ir::Request::from_value(kind, value.clone());
+            let schemas: Vec<(String, String)> =
+                llmtrim_core::stages::tool_stub::extract_raw_tool_schemas(&req_for_schemas)
+                    .into_iter()
+                    .map(|(name, schema)| {
+                        let key = if toolset_hash != 0 {
+                            format!("{toolset_hash:016x}:{name}")
+                        } else {
+                            name
+                        };
+                        (key, schema)
+                    })
+                    .collect();
             if !schemas.is_empty() {
-                recall.register_tool_schemas(schemas);
+                recall_store.register_tool_schemas(schemas);
             }
         }
 
         // Pre-pipeline `memo::inspect_prefix`: compute `live_tail_start`, prior per-block
         // provenance, and emitted recall handles in one pass, then touch active pins in
         // O(handles) without scanning frozen text.
-        let salt = memo_salt(kind, config, route_label);
+        let salt = memo_salt(
+            kind,
+            effective_backend,
+            tool_stub_circuit_open,
+            config,
+            route_label,
+        );
         let inspection = if config.memo {
             llmtrim_core::memo::inspect_prefix(memo, &salt, &value)
         } else {
             PrefixInspection::default()
         };
+        let recall_ref = recall.map(Arc::as_ref);
         let mut session_lookup =
-            ServeSessionLookup::new(route_ctx, recall, inspection.provenance.clone());
+            ServeSessionLookup::new(route_ctx, recall_ref, inspection.provenance.clone());
         if !inspection.emitted_handles.is_empty() {
             session_lookup.touch_pinned_handles(&inspection.emitted_handles);
         }
@@ -5656,7 +5701,7 @@ mod imp {
             &mut session_lookup,
         );
         let mut admissions = SessionAdmissionGuard {
-            recall,
+            recall: recall_ref,
             handles: std::mem::take(&mut session_lookup.admitted_handles),
         };
         let stateful = stateful.ok()?;
@@ -5705,6 +5750,8 @@ mod imp {
                 toolset_hash,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: Some(incoming_req_hash),
             };
@@ -5722,7 +5769,7 @@ mod imp {
             .iter()
             .any(|s| s.applied && s.name == "tool_stub");
         let compress_micros = started.elapsed().as_micros() as i64;
-        admissions.commit(&result.request_json);
+        let (surviving_handles, admitted_pairs) = admissions.commit(&result.request_json);
         let pending = Pending {
             // The detected kind, not the host fallback — `handle_response` reads the response
             // usage with this provider's field shapes, so it must match what we compressed as.
@@ -5752,10 +5799,18 @@ mod imp {
             toolset_hash,
             tool_stub_ran,
             deferred_memo,
+            recall: recall.cloned(),
+            committed_recall_handles: surviving_handles,
             stage_savings,
             incoming_req_hash: Some(incoming_req_hash),
         };
-        capture_pair(text, &result.request_json, &pending, &result.stages, &[]);
+        capture_pair(
+            text,
+            &result.request_json,
+            &pending,
+            &result.stages,
+            &admitted_pairs,
+        );
         Some((result.request_json, pending))
     }
 
@@ -5799,16 +5854,14 @@ mod imp {
             .into_owned()
     }
 
-    fn capture_pair(
+    fn capture_pair_to_dir(
+        dir_path: &std::path::Path,
         before: &str,
         after: &str,
         pending: &Pending,
         stages: &[llmtrim_core::pipeline::StageReport],
         admitted: &[(String, String)],
-    ) {
-        let Some(dir_path) = RuntimeConfig::get().capture_dir.clone() else {
-            return;
-        };
+    ) -> Option<PathBuf> {
         // The names of the stages that actually rewrote this request — what an external auditor
         // needs to tell a lossless run that dropped content (a bug) from a lossy stage doing its
         // job. `plan` below is the output-rehydration plan (reversible response-side transforms),
@@ -5851,11 +5904,26 @@ mod imp {
             std::process::id()
         );
         let path = dir_path.join(name);
-        if let Err(e) = std::fs::create_dir_all(&dir_path)
+        if let Err(e) = std::fs::create_dir_all(dir_path)
             .and_then(|_| std::fs::write(&path, record.to_string()))
         {
             eprintln!("llmtrim: capture failed ({}): {e}", path.display());
+            return None;
         }
+        Some(path)
+    }
+
+    fn capture_pair(
+        before: &str,
+        after: &str,
+        pending: &Pending,
+        stages: &[llmtrim_core::pipeline::StageReport],
+        admitted: &[(String, String)],
+    ) {
+        let Some(dir_path) = RuntimeConfig::get().capture_dir.clone() else {
+            return;
+        };
+        let _ = capture_pair_to_dir(&dir_path, before, after, pending, stages, admitted);
 
         // Bound the corpus so it can't fill the disk (which starves the daemon's pidfile and
         // ledger writes). Checked every N captures — read_dir over the whole corpus is too
@@ -5915,11 +5983,19 @@ mod imp {
     }
 
     /// Deterministic memo context salt shared across pre-pipeline `inspect_prefix`, post-pipeline
-    /// `replay`, and deferred `record_with_provenance`. Folding in `(kind, route_label, config)`
-    /// prevents cross-splicing across presets or providers while being computable before stages run.
-    fn memo_salt(kind: ProviderKind, config: &DenseConfig, route_label: &str) -> Vec<u8> {
+    /// `replay`, and deferred `record_with_provenance`. Folding in `(kind, effective_backend,
+    /// tool_stub_circuit_open, route_label, config)` prevents cross-splicing across presets,
+    /// providers, `/sub` backends, or `tool_stub` circuit-breaker states while being computable
+    /// before stages run.
+    fn memo_salt(
+        kind: ProviderKind,
+        effective_backend: EffectiveBackend,
+        tool_stub_circuit_open: bool,
+        config: &DenseConfig,
+        route_label: &str,
+    ) -> Vec<u8> {
         format!(
-            "{kind:?}|{route_label}|{}",
+            "{kind:?}|{effective_backend:?}|cb={tool_stub_circuit_open}|{route_label}|{}",
             serde_json::to_string(config).unwrap_or_default()
         )
         .into_bytes()
@@ -6050,7 +6126,7 @@ mod imp {
 
     impl Drop for Finalize {
         fn drop(&mut self) {
-            let Some(p) = self.pending.take() else {
+            let Some(mut p) = self.pending.take() else {
                 return;
             };
             let buf = self
@@ -6134,6 +6210,13 @@ mod imp {
             } else {
                 None
             };
+            // Commit deferred recall handles for non-streaming 2xx responses that did not carry
+            // an embedded upstream error frame. (SSE responses already moved their handles into
+            // `PreCommitState`; failed responses leave handles in `p` so `Pending::drop` rolls
+            // them back.)
+            if self.http_success && !is_sub_fallback_body(&buf) {
+                p.commit_recall_handles();
+            }
             let mut rec = record_from(p, usage);
             if let Some(outcome) = ghost_outcome {
                 rec.outcome = Some(outcome.into());
@@ -6630,7 +6713,9 @@ mod imp {
         let loaded_config = Arc::new(DenseConfig::load_for_interceptor());
         let enable_recall = RuntimeConfig::get().first_arrival_recall
             || loaded_config.ccr
-            || loaded_config.auto;
+            || loaded_config.auto
+            || llmtrim_core::stages::tool_stub::ToolStubMode::parse(&loaded_config.tool_stub_mode)
+                != llmtrim_core::stages::tool_stub::ToolStubMode::Off;
         let handler = Interceptor {
             config: loaded_config,
             ledger: tx,
@@ -9107,6 +9192,8 @@ mod imp {
                 toolset_hash: 0,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: None,
             };
@@ -9709,6 +9796,8 @@ mod imp {
                 toolset_hash: 0,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: None,
             });
@@ -9774,6 +9863,8 @@ mod imp {
                 toolset_hash: 0,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: None,
             });
@@ -9832,6 +9923,8 @@ mod imp {
                 toolset_hash: 0,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: None,
             });
@@ -9891,6 +9984,8 @@ mod imp {
                     toolset_hash: 0,
                     tool_stub_ran: false,
                     deferred_memo: None,
+                    recall: None,
+                    committed_recall_handles: Vec::new(),
                     stage_savings: StageSavings::default(),
                     incoming_req_hash: None,
                 });
@@ -9954,6 +10049,8 @@ mod imp {
                 toolset_hash: 0,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: None,
             });
@@ -10058,6 +10155,8 @@ mod imp {
                 toolset_hash: 0,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: None,
             });
@@ -10169,6 +10268,8 @@ mod imp {
                 toolset_hash: 0,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: None,
             });
@@ -10269,6 +10370,8 @@ mod imp {
                 toolset_hash: 0,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: None,
             });
@@ -10399,10 +10502,15 @@ mod imp {
                 {"name": "Beta", "input_schema": {"type": "object"}}
             ]);
 
-            let hash_a = full_toolset_hash(Some(&tools_a));
-            let hash_a_cache = full_toolset_hash(Some(&tools_a_with_cache));
-            let hash_b = full_toolset_hash(Some(&tools_b));
+            let hash_a = compute_toolset_hash(Some(&tools_a));
+            let hash_a_cache = compute_toolset_hash(Some(&tools_a_with_cache));
+            let hash_b = compute_toolset_hash(Some(&tools_b));
             assert_ne!(hash_a, 0);
+            assert_eq!(
+                hash_a,
+                llmtrim_core::stages::tool_stub::full_toolset_hash(tools_a.as_array().unwrap()),
+                "serve.rs must delegate directly to llmtrim_core::stages::tool_stub::full_toolset_hash"
+            );
             assert_eq!(
                 hash_a, hash_a_cache,
                 "cache_control and key ordering must not change full_toolset_hash"
@@ -10460,7 +10568,7 @@ mod imp {
             let port = stub_http_server("HTTP/1.1 200 OK", replay_body);
             let (mut handler, rx) = make_interceptor();
 
-            let toolset_hash = full_toolset_hash(Some(&serde_json::json!([
+            let toolset_hash = compute_toolset_hash(Some(&serde_json::json!([
                 {"name": "Read", "input_schema": {"type": "object"}}
             ])));
 
@@ -10488,6 +10596,8 @@ mod imp {
                 toolset_hash,
                 tool_stub_ran: true,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings {
                     dedup_delta: 0,
                     ccr: 0,
@@ -10588,6 +10698,8 @@ mod imp {
                 toolset_hash: 0,
                 tool_stub_ran: false,
                 deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: savings,
                 incoming_req_hash: Some(req_hash),
             };
@@ -10835,6 +10947,8 @@ mod imp {
             let mut pc = PreCommitState {
                 memo: Arc::clone(&memo),
                 deferred_memo: Some(deferred.clone()),
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 original: Some(OriginalRequest {
                     url: "https://api.anthropic.com/v1/messages".into(),
                     headers: vec![],
@@ -10879,6 +10993,8 @@ mod imp {
             let mut pc_err = PreCommitState {
                 memo: Arc::clone(&memo_err),
                 deferred_memo: Some(deferred),
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 original: Some(OriginalRequest {
                     url: "https://api.anthropic.com/v1/messages".into(),
                     headers: vec![],
@@ -10903,7 +11019,9 @@ mod imp {
 
         #[test]
         fn compress_blocking_registers_tool_schemas_and_touches_pinned_handles() {
-            let store = crate::recall::RecallStore::new(crate::recall::Limits::default());
+            let store = Arc::new(crate::recall::RecallStore::new(
+                crate::recall::Limits::default(),
+            ));
             let memo = Memo::with_capacity(64);
             let cfg = DenseConfig::preset("agent").unwrap();
 
@@ -10933,7 +11051,7 @@ mod imp {
                 ]
             });
             let body1 = serde_json::to_vec(&turn1).unwrap();
-            let (_json1, pending1) = compress_blocking_with_route(
+            let (_json1, mut pending1) = compress_blocking_with_route(
                 &cfg,
                 &body1,
                 ProviderKind::Anthropic,
@@ -10960,6 +11078,7 @@ mod imp {
             );
             let deferred = pending1
                 .deferred_memo
+                .take()
                 .expect("net win must attach DeferredMemoCommit");
             // Simulate upstream commit with a synthetic recall handle inside Turn 1's stored item.
             let mut forwarded_with_handle = (*deferred.forwarded).clone();
@@ -11023,6 +11142,8 @@ mod imp {
                     forwarded: Arc::new(fwd_val.clone()),
                     block_provenance: BTreeMap::new(),
                 }),
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: Some(1),
             });
@@ -11081,6 +11202,8 @@ mod imp {
                     forwarded: Arc::new(fwd_val),
                     block_provenance: BTreeMap::new(),
                 }),
+                recall: None,
+                committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
                 incoming_req_hash: Some(2),
             });
@@ -11144,6 +11267,385 @@ mod imp {
                 fb.anthropic_body,
                 raw_body.as_bytes(),
                 "mid-request /sub failover must hold the raw un-stubbed original body"
+            );
+        }
+
+        #[test]
+        fn memo_salt_isolates_backend_and_tool_stub_circuit_breaker() {
+            let cfg = DenseConfig::preset("agent").unwrap();
+            let memo = Memo::with_capacity(64);
+
+            let full_tools = serde_json::json!([
+                {
+                    "name": "mcp__db__query",
+                    "description": "Full detailed SQL query tool documentation.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "sql": {"type": "string", "description": "Arbitrary SQL statement"}
+                        },
+                        "required": ["sql"]
+                    }
+                }
+            ]);
+            let stubbed_tools = serde_json::json!([
+                {
+                    "name": "mcp__db__query",
+                    "description": "Full detailed SQL query tool documentation. Call llmtrim_tool_describe(\"mcp__db__query\") for full schema.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"sql": {"type": "string"}},
+                        "required": ["sql"],
+                        "additionalProperties": true
+                    }
+                }
+            ]);
+
+            let turn1_orig = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "tools": full_tools,
+                "messages": [{"role": "user", "content": "run query"}]
+            });
+            let turn1_stubbed = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "tools": stubbed_tools,
+                "messages": [{"role": "user", "content": "run query"}]
+            });
+
+            let salt_closed = memo_salt(
+                ProviderKind::Anthropic,
+                EffectiveBackend::AnthropicDirect,
+                false,
+                &cfg,
+                "agent",
+            );
+            let salt_cb_open = memo_salt(
+                ProviderKind::Anthropic,
+                EffectiveBackend::AnthropicDirect,
+                true,
+                &cfg,
+                "agent",
+            );
+            let salt_openai = memo_salt(
+                ProviderKind::Anthropic,
+                EffectiveBackend::OpenAiCompatible,
+                false,
+                &cfg,
+                "agent",
+            );
+
+            assert_ne!(
+                salt_closed, salt_cb_open,
+                "opening tool_stub circuit breaker must change memo_salt"
+            );
+            assert_ne!(
+                salt_closed, salt_openai,
+                "switching effective_backend must change memo_salt"
+            );
+
+            // Commit Turn 1 with stubbed tools under (AnthropicDirect, cb=false).
+            llmtrim_core::memo::record_with_provenance(
+                &memo,
+                &salt_closed,
+                &turn1_orig,
+                &turn1_stubbed,
+                &BTreeMap::new(),
+            );
+
+            // Control: same salt DOES replay Turn 1's stubbed tools.
+            let mut same_ctx_cand = turn1_orig.clone();
+            let reused_same =
+                llmtrim_core::memo::replay(&memo, &salt_closed, &turn1_orig, &mut same_ctx_cand);
+            assert!(reused_same > 0);
+            assert_eq!(same_ctx_cand["tools"], stubbed_tools);
+
+            // Flipping tool_stub_circuit_open false -> true must NOT replay Turn 1's stubbed tools.
+            let mut cb_open_cand = turn1_orig.clone();
+            let reused_cb =
+                llmtrim_core::memo::replay(&memo, &salt_cb_open, &turn1_orig, &mut cb_open_cand);
+            assert_eq!(reused_cb, 0);
+            assert_eq!(
+                cb_open_cand["tools"], full_tools,
+                "memo::replay must not restore Turn-1 stubbed tools once circuit breaker opens"
+            );
+
+            // Flipping effective_backend AnthropicDirect -> OpenAiCompatible must NOT replay stubbed tools.
+            let mut openai_cand = turn1_orig.clone();
+            let reused_openai =
+                llmtrim_core::memo::replay(&memo, &salt_openai, &turn1_orig, &mut openai_cand);
+            assert_eq!(reused_openai, 0);
+            assert_eq!(
+                openai_cand["tools"], full_tools,
+                "memo::replay must not restore Turn-1 stubbed tools on translated /sub backend"
+            );
+        }
+
+        #[test]
+        fn capture_pair_redacts_admitted_tool_output_pointers_in_before() {
+            let store = crate::recall::RecallStore::new(crate::recall::Limits::default());
+            let crate::recall::Admission::Stored(surviving_handle) = store
+                .admit("sess-cap", b"TOP_SECRET_TOOL_OUTPUT".to_vec())
+                .unwrap()
+            else {
+                panic!("expected Stored");
+            };
+            let crate::recall::Admission::Stored(dropped_handle) = store
+                .admit("sess-cap", b"DROPPED_OUTPUT".to_vec())
+                .unwrap()
+            else {
+                panic!("expected Stored");
+            };
+
+            let before = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "tu_1",
+                        "content": "TOP_SECRET_TOOL_OUTPUT line 1\nline 2"
+                    }]
+                }]
+            })
+            .to_string();
+            let after = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "tu_1",
+                        "content": format!("[llmtrim:ccr handle={surviving_handle} lines=2]")
+                    }]
+                }]
+            })
+            .to_string();
+
+            let mut guard = SessionAdmissionGuard {
+                recall: Some(&store),
+                handles: vec![surviving_handle.clone(), dropped_handle.clone()],
+            };
+            let (surviving, admitted_pairs) = guard.commit(&after);
+            assert_eq!(surviving, vec![surviving_handle.clone()]);
+            assert_eq!(
+                admitted_pairs,
+                vec![(
+                    "/messages/0/content/0/content".to_string(),
+                    surviving_handle.clone()
+                )]
+            );
+            assert!(
+                store.get(&dropped_handle).is_err(),
+                "non-surviving handle must be rolled back by commit"
+            );
+
+            let pending = Pending {
+                provider: ProviderKind::Anthropic,
+                model: Some("claude-sonnet-4".to_string()),
+                tokenizer: "approx".to_string(),
+                exact: false,
+                input_before: 100,
+                input_after: 40,
+                compress_micros: 10,
+                plan: "[]".to_string(),
+                original: None,
+                output_shaped: false,
+                frozen_input_tokens: None,
+                breakdown: None,
+                reroute: None,
+                fallback: None,
+                compact: None,
+                effective_backend: EffectiveBackend::AnthropicDirect,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                recall: None,
+                committed_recall_handles: Vec::new(),
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
+            };
+
+            let dir = std::env::temp_dir().join(format!(
+                "llmtrim-cap-redact-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let path = capture_pair_to_dir(&dir, &before, &after, &pending, &[], &admitted_pairs)
+                .expect("capture file written");
+            let raw = std::fs::read_to_string(&path).expect("read capture");
+            let record: Value = serde_json::from_str(&raw).expect("valid capture JSON");
+            let captured_before = record["before"].as_str().expect("before string");
+            let captured_after = record["after"].as_str().expect("after string");
+
+            assert!(
+                !captured_before.contains("TOP_SECRET_TOOL_OUTPUT"),
+                "admitted tool output must not appear in captured_before"
+            );
+            let before_val: Value = serde_json::from_str(captured_before).unwrap();
+            assert_eq!(
+                before_val.pointer("/messages/0/content/0/content"),
+                Some(&Value::String(
+                    "[llmtrim: admitted tool output redacted]".to_string()
+                ))
+            );
+            assert!(
+                !captured_after.contains(&surviving_handle),
+                "recall handle must be redacted from captured_after"
+            );
+            assert!(captured_after.contains("r_[redacted]"));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn handle_response_inner_rolls_back_recall_handles_on_failure_and_keeps_on_commit() {
+            let store = Arc::new(crate::recall::RecallStore::new(
+                crate::recall::Limits::default(),
+            ));
+
+            let make_pending = |handles: Vec<String>, original: Option<OriginalRequest>| Pending {
+                provider: ProviderKind::Anthropic,
+                model: Some("claude-sonnet-4".to_string()),
+                tokenizer: "approx".to_string(),
+                exact: false,
+                input_before: 200,
+                input_after: 80,
+                compress_micros: 100,
+                plan: "[]".to_string(),
+                original,
+                output_shaped: false,
+                frozen_input_tokens: None,
+                breakdown: None,
+                reroute: None,
+                fallback: None,
+                compact: None,
+                effective_backend: EffectiveBackend::AnthropicDirect,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                recall: Some(Arc::clone(&store)),
+                committed_recall_handles: handles,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
+            };
+
+            // 1. 400 replay verbatim rolls back admitted handles + rerun fingerprint.
+            let crate::recall::Admission::Stored(h_400) =
+                store.admit("s-400", b"payload-400".to_vec()).unwrap()
+            else {
+                panic!("expected Stored");
+            };
+            let port = stub_http_server("HTTP/1.1 200 OK", r#"{"id":"replayed"}"#);
+            let (mut handler, _rx) = make_interceptor();
+            handler.pending = Some(make_pending(
+                vec![h_400.clone()],
+                Some(OriginalRequest {
+                    url: format!("http://127.0.0.1:{port}/v1/messages"),
+                    headers: vec![("content-type".to_string(), "application/json".to_string())],
+                    body: b"{}".to_vec(),
+                }),
+            ));
+            let resp_400 = Response::builder()
+                .status(400)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"error":"bad"}"#))
+                .unwrap();
+            let out = handler.handle_response_inner(resp_400).await;
+            assert_eq!(out.status().as_u16(), 200);
+            assert!(
+                store.get(&h_400).is_err(),
+                "400 replay must roll back admitted recall handle"
+            );
+            assert!(
+                matches!(
+                    store.admit("s-400", b"payload-400".to_vec()).unwrap(),
+                    crate::recall::Admission::Stored(_)
+                ),
+                "400 replay must also clear rerun fingerprint"
+            );
+
+            // 2. Pre-commit SSE error rolls back admitted handles + rerun fingerprint.
+            let crate::recall::Admission::Stored(h_sse_err) =
+                store.admit("s-sse-err", b"payload-sse-err".to_vec()).unwrap()
+            else {
+                panic!("expected Stored");
+            };
+            let (mut handler, _rx) = make_interceptor();
+            handler.pending = Some(make_pending(vec![h_sse_err.clone()], None));
+            let err_stream = hudsucker::futures::stream::iter(vec![
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                    b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+                )),
+            ]);
+            let resp_sse_err = Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(err_stream))
+                .unwrap();
+            let out = handler.handle_response_inner(resp_sse_err).await;
+            let _ = drain_body(out.into_body()).await;
+            assert!(
+                store.get(&h_sse_err).is_err(),
+                "pre-commit SSE error must roll back admitted recall handle"
+            );
+            assert!(
+                matches!(
+                    store.admit("s-sse-err", b"payload-sse-err".to_vec()).unwrap(),
+                    crate::recall::Admission::Stored(_)
+                ),
+                "pre-commit SSE error must also clear rerun fingerprint"
+            );
+
+            // 3. 429 failure rolls back admitted handles.
+            let crate::recall::Admission::Stored(h_429) =
+                store.admit("s-429", b"payload-429".to_vec()).unwrap()
+            else {
+                panic!("expected Stored");
+            };
+            let (mut handler, _rx) = make_interceptor();
+            handler.pending = Some(make_pending(vec![h_429.clone()], None));
+            let resp_429 = Response::builder()
+                .status(429)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"error":"rate_limit"}"#))
+                .unwrap();
+            let out = handler.handle_response_inner(resp_429).await;
+            let _ = drain_body(out.into_body()).await;
+            assert!(
+                store.get(&h_429).is_err(),
+                "429 must roll back admitted recall handle"
+            );
+
+            // 4. Committed SSE content keeps handles alive in RecallStore.
+            let crate::recall::Admission::Stored(h_sse_ok) =
+                store.admit("s-sse-ok", b"payload-sse-ok".to_vec()).unwrap()
+            else {
+                panic!("expected Stored");
+            };
+            let (mut handler, _rx) = make_interceptor();
+            handler.pending = Some(make_pending(vec![h_sse_ok.clone()], None));
+            let ok_stream = hudsucker::futures::stream::iter(vec![
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":80,\"output_tokens\":1}}}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                )),
+            ]);
+            let resp_sse_ok = Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(ok_stream))
+                .unwrap();
+            let out = handler.handle_response_inner(resp_sse_ok).await;
+            let _ = drain_body(out.into_body()).await;
+            assert_eq!(
+                store.get(&h_sse_ok).unwrap(),
+                b"payload-sse-ok",
+                "committed SSE content must keep admitted recall handles in RecallStore"
             );
         }
     }

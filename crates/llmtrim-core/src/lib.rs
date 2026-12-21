@@ -487,17 +487,22 @@ pub fn compress_with_session(
     };
     req.set_rtk_passthrough(config.assume_rtk_shell, config.rtk_passthrough_max_tokens);
 
-    // Admit recoverable handles ONLY when the host declares recall capability (`McpTool`, or
-    // `CliBash` when `ccr_allow_cli_recall` is enabled), ensuring read-only subagents
-    // (`RecallCapability::None`) receive zero handles.
-    let can_recall = match session.route_context().recall_cap {
-        session::RecallCapability::None => false,
-        session::RecallCapability::McpTool => true,
-        session::RecallCapability::CliBash => config.ccr_allow_cli_recall,
-    };
+    // Trust host-declared `RouteContext.recall_cap` for pre-admission: any non-`None`
+    // capability admits handles (e.g. `CliBash` may back `ToolOutputStage` first-arrival
+    // recall even when `ccr_allow_cli_recall == false`, while `CcrStage` enforces
+    // `allow_cli_recall` independently). Read-only subagents (`RecallCapability::None`)
+    // receive zero handles.
+    let can_recall = !matches!(
+        session.route_context().recall_cap,
+        session::RecallCapability::None
+    );
     if can_recall {
         let idx = ir::ToolInvocationIndex::from_request(&req);
         let session_id = session.route_context().session_id.clone();
+        let min_tok = config
+            .dedup_delta_min_tokens
+            .min(config.ccr_trigger_tokens / 2)
+            .max(64);
         let mut hints = BTreeMap::new();
         for rec in idx.results() {
             if let Some(start) = live_tail_start
@@ -511,6 +516,11 @@ pub fn compress_with_session(
             let Some(raw) = req.get_str(&rec.pointer) else {
                 continue;
             };
+            let est_tokens = raw.len().div_ceil(4);
+            let line_count = raw.lines().count();
+            if est_tokens < min_tok && line_count < config.toolout_min_lines {
+                continue;
+            }
             if idx.origin_class(
                 &rec.pointer,
                 raw,
@@ -1262,6 +1272,151 @@ mod tests {
                 "LANE_DELIVERY job=11111111-2222-3333-4444-555555555555 sha256=deadbeef"
             ),
             "clipped last line is not the courier trailer: {shaped}"
+        );
+    }
+
+    struct RecordingSession {
+        route: session::RouteContext,
+        stored: Vec<(session::RecoverableMeta, std::sync::Arc<str>)>,
+    }
+
+    impl session::SessionLookup for RecordingSession {
+        fn route_context(&self) -> &session::RouteContext {
+            &self.route
+        }
+
+        fn prior_block_provenance(
+            &self,
+            _msg_index: usize,
+            _block_idx: u32,
+        ) -> Option<session::BlockProvenance> {
+            None
+        }
+
+        fn store_recoverable(
+            &mut self,
+            meta: session::RecoverableMeta,
+            raw: std::sync::Arc<str>,
+        ) -> Option<String> {
+            let id = format!("r_test_{}", self.stored.len());
+            self.stored.push((meta, raw));
+            Some(id)
+        }
+
+        fn touch_pinned_handles(&mut self, _handle_ids: &[String]) {}
+    }
+
+    #[test]
+    fn compress_with_session_skips_pre_admission_for_tiny_outputs() {
+        // Tiny tool output (< 64 est tokens and < 20 lines) cannot be evicted by dedup_delta,
+        // ccr, or toolout and must not speculatively allocate a RecallStore handle.
+        let tiny = "ok: 3 tests passed\n";
+        assert!(tiny.len().div_ceil(4) < 64);
+        assert!(tiny.lines().count() < 20);
+
+        let input = serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_tiny", "name": "Bash", "input": {"command": "cargo test"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_tiny", "content": tiny}
+                ]}
+            ]
+        })
+        .to_string();
+
+        let cfg = config::DenseConfig::preset("agent").unwrap();
+        let mut sess = RecordingSession {
+            route: session::RouteContext {
+                session_id: "s_tiny".into(),
+                backend: session::EffectiveBackend::AnthropicDirect,
+                recall_cap: session::RecallCapability::McpTool,
+                ..session::RouteContext::default()
+            },
+            stored: Vec::new(),
+        };
+
+        compress_with_session(
+            &input,
+            Some(ProviderKind::Anthropic),
+            &cfg,
+            None,
+            Some(1),
+            BTreeMap::new(),
+            Vec::new(),
+            &mut sess,
+        )
+        .expect("compress_with_session");
+
+        assert!(
+            sess.stored.is_empty(),
+            "tiny output must not call store_recoverable, got {} stored",
+            sess.stored.len()
+        );
+    }
+
+    #[test]
+    fn compress_with_session_trusts_host_cli_bash_recall_cap_even_when_ccr_cli_disabled() {
+        // Host declared `RecallCapability::CliBash` (e.g. for ToolOutputStage first-arrival
+        // recall) while `ccr_allow_cli_recall = false`: pre-admission must still admit non-tiny
+        // outputs, while `CcrStage` independently refrains from emitting a CCR stub.
+        let big_log = (0..260)
+            .map(|i| format!("INFO worker {i:04}: steady-state progress payload alpha beta gamma"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let input = serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_big", "name": "Bash", "input": {"command": "cargo test"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_big", "content": big_log}
+                ]}
+            ]
+        })
+        .to_string();
+
+        let mut cfg = config::DenseConfig::preset("agent").unwrap();
+        cfg.ccr_allow_cli_recall = false;
+
+        let mut sess = RecordingSession {
+            route: session::RouteContext {
+                session_id: "s_cli".into(),
+                backend: session::EffectiveBackend::AnthropicDirect,
+                recall_cap: session::RecallCapability::CliBash,
+                ..session::RouteContext::default()
+            },
+            stored: Vec::new(),
+        };
+
+        let out = compress_with_session(
+            &input,
+            Some(ProviderKind::Anthropic),
+            &cfg,
+            None,
+            Some(1),
+            BTreeMap::new(),
+            Vec::new(),
+            &mut sess,
+        )
+        .expect("compress_with_session");
+
+        assert_eq!(
+            sess.stored.len(),
+            1,
+            "CliBash host capability must still admit non-tiny outputs when ccr_allow_cli_recall=false"
+        );
+        let body: Value = serde_json::from_str(&out.result.request_json).unwrap();
+        let content = body
+            .pointer("/messages/1/content/0/content")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(
+            !content.starts_with("[llmtrim:ccr"),
+            "CcrStage must still honor ccr_allow_cli_recall=false independently: {content}"
         );
     }
 }

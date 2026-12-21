@@ -927,15 +927,16 @@ fn build_invocation(
     let target_key = if is_internal_recall {
         None
     } else if is_file_read_tool_name(tool_name) {
-        args.and_then(extract_path_field).map(|p| {
-            let offset = extract_u32_field(args.unwrap(), &["offset", "StartLine", "start_line"]);
-            let limit = extract_u32_field(args.unwrap(), &["limit", "EndLine", "end_line"]);
-            TargetKey::FileRead {
-                canonical_path: canonicalize_path(p),
-                offset,
-                limit,
-            }
-        })
+        args.and_then(|a| extract_path_field(a).map(|p| (a, p)))
+            .map(|(a, p)| {
+                let offset = extract_u32_field(a, &["offset", "StartLine", "start_line"]);
+                let limit = extract_u32_field(a, &["limit", "EndLine", "end_line"]);
+                TargetKey::FileRead {
+                    canonical_path: canonicalize_path(p),
+                    offset,
+                    limit,
+                }
+            })
     } else if is_shell {
         command.as_deref().map(|cmd| TargetKey::IdempotentTool {
             tool_name: "shell".to_string(),

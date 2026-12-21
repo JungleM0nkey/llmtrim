@@ -532,14 +532,18 @@ fn stub_parameter_schema(schema: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Collapse a single property subschema to minimal `{"type": "<original_type>"}` (or `{}` when
-/// no concrete type is declared or inferable).
+/// Collapse a single property subschema to minimal `{"type": "<original_type>"}` (with
+/// `"items": {}` for `"array"` so OpenAI `parameters` and Gemini `functionDeclarations` stay
+/// schema-valid, or `{}` when no concrete type is declared or inferable).
 fn minimal_property_schema(prop: &Value) -> Value {
     let Some(ty) = extract_minimal_type(prop) else {
         return Value::Object(Map::new());
     };
-    let mut m = Map::with_capacity(1);
+    let mut m = Map::with_capacity(if ty == "array" { 2 } else { 1 });
     m.insert("type".to_string(), Value::String(ty.to_string()));
+    if ty == "array" {
+        m.insert("items".to_string(), Value::Object(Map::new()));
+    }
     Value::Object(m)
 }
 
@@ -959,7 +963,7 @@ mod tests {
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(props["param_0"], json!({"type": "string"}));
         assert_eq!(props["param_1"], json!({"type": "integer"}));
-        assert_eq!(props["param_2"], json!({"type": "array"}));
+        assert_eq!(props["param_2"], json!({"type": "array", "items": {}}));
         assert_eq!(props["filter_tree"], json!({"type": "object"}));
         // Key order preserved verbatim.
         let orig_keys: Vec<&String> = body["tools"][0]["input_schema"]["properties"]
@@ -1298,5 +1302,67 @@ mod tests {
             "input_schema": {"properties": {"b": {"type": "integer"}, "a": {"type": "string"}}, "type": "object"}
         });
         assert_eq!(full_toolset_hash(&[a]), full_toolset_hash(&[b]));
+    }
+
+    #[test]
+    fn array_property_stubs_with_empty_items_object_for_openai_and_gemini_validity() {
+        let prop = json!({
+            "type": "array",
+            "description": "List of labels to filter by",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "string"}}
+            }
+        });
+        assert_eq!(
+            minimal_property_schema(&prop),
+            json!({"type": "array", "items": {}})
+        );
+
+        // Also verify an inferred array property (via `items` without explicit `type`) and
+        // a translated OpenAI backend stub with `allow_translated_backends = true`.
+        let inferred_array = json!({"items": {"type": "string"}});
+        assert_eq!(
+            minimal_property_schema(&inferred_array),
+            json!({"type": "array", "items": {}})
+        );
+
+        let body = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "query notion"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__notion__query_database",
+                        "description": bulky_mcp_tool("mcp__notion__query_database", false)["description"].clone(),
+                        "parameters": bulky_mcp_tool("mcp__notion__query_database", false)["input_schema"].clone()
+                    }
+                }
+            ]
+        });
+        let mut req = Request::from_value(ProviderKind::OpenAi, body);
+        req.set_route_context(RouteContext {
+            session_id: "sub-arr".into(),
+            backend: EffectiveBackend::OpenAiCompatible,
+            tool_describe_available: true,
+            tool_stub_circuit_open: false,
+            ..RouteContext::default()
+        });
+        let stage = ToolStubStage {
+            mode: ToolStubMode::Mcp,
+            allow_translated_backends: true,
+            ..ToolStubStage::default()
+        };
+        let counter = counter_for(ProviderKind::OpenAi, Some("gpt-4o")).unwrap();
+        let out = pipeline::run(
+            &mut req,
+            &crate::provider::OpenAiProvider,
+            counter.as_ref(),
+            &[Box::new(stage)],
+        );
+        assert!(out.stages[0].applied);
+        let props = &req.raw()["tools"][0]["function"]["parameters"]["properties"];
+        assert_eq!(props["param_2"], json!({"type": "array", "items": {}}));
     }
 }

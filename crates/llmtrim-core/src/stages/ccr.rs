@@ -175,7 +175,7 @@ impl Transform for CcrStage {
                 continue;
             }
 
-            let stub = build_ccr_stub(handle, rec, raw, raw_tokens, self.allow_cli_recall);
+            let stub = build_ccr_stub(handle, rec, raw, raw_tokens, route_ctx.recall_cap);
             let stub_tokens = estimate_tokens(&stub);
             if !weights.should_evict_ccr(
                 raw_tokens,
@@ -237,7 +237,7 @@ fn build_ccr_stub(
     rec: &ToolResultRecord,
     raw: &str,
     raw_tokens: usize,
-    allow_cli_recall: bool,
+    recall_cap: RecallCapability,
 ) -> String {
     let tool_name = rec
         .invocation
@@ -247,12 +247,13 @@ fn build_ccr_stub(
         .unwrap_or("tool");
     let target = format_target(rec);
     let line_count = raw.lines().count();
-    let recall_instruction = if allow_cli_recall {
-        format!(
-            "use llmtrim_recall_query or `llmtrim recall {handle} --lines 1-80|--grep <re>|--query <terms>`"
-        )
-    } else {
-        "use llmtrim_recall_query".to_string()
+    let recall_instruction = match recall_cap {
+        RecallCapability::McpTool | RecallCapability::None => {
+            format!("use llmtrim_recall_query(handle=\"{handle}\")")
+        }
+        RecallCapability::CliBash => {
+            format!("use `llmtrim recall {handle} --lines 1-80|--grep <re>|--query <terms>`")
+        }
     };
     let header = format!(
         "[llmtrim:ccr handle={handle} | {tool_name} `{target}` | {line_count} lines (~{raw_tokens} tok) | {recall_instruction}]"
@@ -405,8 +406,10 @@ mod tests {
             ),
             "unexpected turn 9 stub: {turn9}"
         );
-        assert!(turn9.contains("llmtrim_recall_query"));
-        assert!(turn9.contains("llmtrim recall r_live_turn9 --lines 1-80|--grep <re>|--query <terms>"));
+        assert!(!turn9.contains("llmtrim_recall_query"));
+        assert!(turn9.contains(
+            "use `llmtrim recall r_live_turn9 --lines 1-80|--grep <re>|--query <terms>`"
+        ));
         assert!(turn9.contains("live_mid line 0001:"));
         assert!(turn9.contains("live_mid line 0003:"));
         assert!(!turn9.contains("live_mid line 0004:"));
@@ -634,5 +637,66 @@ mod tests {
             Some(ccr_body.as_str())
         );
         assert!(req.block_provenance().is_empty());
+    }
+
+    #[test]
+    fn build_ccr_stub_formats_recall_instruction_strictly_from_recall_cap() {
+        let huge = make_lines("payload", 250);
+        let mk_req = |recall_cap: RecallCapability, handle: &str| {
+            let body = json!({
+                "model": "claude-sonnet-4-6",
+                "messages": [
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "src/a.rs"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": huge}
+                    ]}
+                ]
+            });
+            let mut req = Request::from_value(ProviderKind::Anthropic, body);
+            req.set_live_tail_start(Some(1));
+            req.set_route_context(RouteContext {
+                session_id: "s_cap".into(),
+                backend: EffectiveBackend::AnthropicDirect,
+                recall_cap,
+                ..RouteContext::default()
+            });
+            req.set_recovery_hints(BTreeMap::from([(
+                "/messages/1/content/0/content".into(),
+                handle.into(),
+            )]));
+            req
+        };
+
+        let p = for_kind(ProviderKind::Anthropic);
+
+        let mut mcp_req = mk_req(RecallCapability::McpTool, "r_mcp_only");
+        CcrStage::default()
+            .apply(&mut mcp_req, p.as_ref(), &mut Vec::new())
+            .unwrap();
+        let mcp_stub = mcp_req.get_str("/messages/1/content/0/content").unwrap();
+        assert!(
+            mcp_stub.contains("use llmtrim_recall_query(handle=\"r_mcp_only\")"),
+            "McpTool stub must instruct llmtrim_recall_query: {mcp_stub}"
+        );
+        assert!(
+            !mcp_stub.contains("llmtrim recall "),
+            "McpTool stub must not instruct CLI bash recall: {mcp_stub}"
+        );
+
+        let mut cli_req = mk_req(RecallCapability::CliBash, "r_cli_only");
+        CcrStage::default()
+            .apply(&mut cli_req, p.as_ref(), &mut Vec::new())
+            .unwrap();
+        let cli_stub = cli_req.get_str("/messages/1/content/0/content").unwrap();
+        assert!(
+            cli_stub.contains("use `llmtrim recall r_cli_only --lines 1-80|--grep <re>|--query <terms>`"),
+            "CliBash stub must instruct CLI recall: {cli_stub}"
+        );
+        assert!(
+            !cli_stub.contains("llmtrim_recall_query"),
+            "CliBash stub must not instruct MCP recall tool: {cli_stub}"
+        );
     }
 }
