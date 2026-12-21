@@ -44,6 +44,7 @@ once_cell.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+similar = "2.7.0"
 stop-words = "0.10.1"
 # Optional: embeds ~8.3 MB of BPE vocab assets. Behind the default-on `tiktoken` feature
 # so size-constrained targets (wasm) can drop it and fall back to the estimate tokenizer.
@@ -111,6 +112,9 @@ skeleton = [
   "dep:tree-sitter-ruby",
   "dep:tree-sitter-php",
 ]
+
+[dev-dependencies]
+proptest = "1"
 
 [lints]
 workspace = true

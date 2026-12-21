@@ -33,13 +33,19 @@ async fn initialize_list_and_call_over_jsonrpc() {
     // The client side: `()` is a no-op ClientHandler. `serve` performs `initialize` for us.
     let client = ().serve(client_transport).await.expect("client initialize");
 
-    // tools/list advertises exactly the three documented tools, each with an input schema.
+    // tools/list advertises all five documented tools, each with an input schema.
     let tools = client.list_all_tools().await.expect("tools/list");
     let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     names.sort_unstable();
     assert_eq!(
         names,
-        ["llmtrim_compress", "llmtrim_compress_text", "llmtrim_stats"]
+        [
+            "llmtrim_compress",
+            "llmtrim_compress_text",
+            "llmtrim_recall_query",
+            "llmtrim_stats",
+            "llmtrim_tool_describe",
+        ]
     );
     assert!(
         tools.iter().all(|t| !t.input_schema.is_empty()),
@@ -53,6 +59,12 @@ async fn initialize_list_and_call_over_jsonrpc() {
     assert!(schema("llmtrim_compress")["request"].is_object());
     assert!(schema("llmtrim_compress")["provider"].is_object());
     assert!(schema("llmtrim_compress_text")["text"].is_object());
+    assert!(schema("llmtrim_recall_query")["handle"].is_object());
+    assert!(schema("llmtrim_recall_query")["lines"].is_object());
+    assert!(schema("llmtrim_recall_query")["grep"].is_object());
+    assert!(schema("llmtrim_recall_query")["query"].is_object());
+    assert!(schema("llmtrim_recall_query")["max_lines"].is_object());
+    assert!(schema("llmtrim_tool_describe")["name"].is_object());
 
     // Helper: call a tool over JSON-RPC and parse its single text result as JSON.
     async fn call(
@@ -107,6 +119,64 @@ async fn initialize_list_and_call_over_jsonrpc() {
     let payload = call(&client, "llmtrim_stats", serde_json::Map::new()).await;
     assert!(payload["requests"].as_u64().is_some());
     assert!(payload["by_model"].is_array());
+
+    // llmtrim_recall_query: malformed line range returns JSON-RPC INVALID_PARAMS.
+    let valid_handle = format!("r_{}", "A".repeat(43));
+    let mut bad_range_args = serde_json::Map::new();
+    bad_range_args.insert("handle".into(), json!(valid_handle));
+    bad_range_args.insert("lines".into(), json!("80-1"));
+    let mut bad_range_params = CallToolRequestParams::new("llmtrim_recall_query");
+    bad_range_params.arguments = Some(bad_range_args);
+    let err = client
+        .call_tool(bad_range_params)
+        .await
+        .expect_err("malformed lines range must fail with INVALID_PARAMS");
+    match err {
+        rmcp::ServiceError::McpError(e) => {
+            assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        }
+        other => panic!("expected McpError::INVALID_PARAMS, got {other:?}"),
+    }
+
+    // llmtrim_recall_query: valid handle returns a structured recall_expired recovery hint
+    // when no daemon is running (or when the handle is unknown to a live daemon).
+    let mut recall_args = serde_json::Map::new();
+    recall_args.insert("handle".into(), json!(valid_handle));
+    recall_args.insert("lines".into(), json!("1-20"));
+    let payload = call(&client, "llmtrim_recall_query", recall_args).await;
+    assert_eq!(payload["expired"], true);
+    let hint = payload["hint"].as_str().expect("recall_expired hint");
+    assert!(
+        hint.contains(&format!("[llmtrim:recall_expired handle={valid_handle}")),
+        "expected structured recall_expired hint, got: {hint}"
+    );
+
+    // llmtrim_tool_describe: empty tool name returns JSON-RPC INVALID_PARAMS.
+    let mut empty_name_args = serde_json::Map::new();
+    empty_name_args.insert("name".into(), json!("   "));
+    let mut empty_name_params = CallToolRequestParams::new("llmtrim_tool_describe");
+    empty_name_params.arguments = Some(empty_name_args);
+    let err = client
+        .call_tool(empty_name_params)
+        .await
+        .expect_err("empty tool name must fail with INVALID_PARAMS");
+    match err {
+        rmcp::ServiceError::McpError(e) => {
+            assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        }
+        other => panic!("expected McpError::INVALID_PARAMS, got {other:?}"),
+    }
+
+    // llmtrim_tool_describe: unknown tool (or unavailable daemon) returns a structured hint.
+    let mut describe_args = serde_json::Map::new();
+    describe_args.insert("name".into(), json!("nonexistent_v1_1_tool"));
+    let payload = call(&client, "llmtrim_tool_describe", describe_args).await;
+    assert_eq!(payload["found"], false);
+    assert!(
+        payload["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("[llmtrim:tool_describe_unavailable"))
+    );
 
     client.cancel().await.ok();
     server.abort();

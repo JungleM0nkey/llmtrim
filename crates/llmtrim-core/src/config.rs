@@ -144,9 +144,52 @@ pub struct DenseConfig {
     pub tool_minify_schema: bool,
     /// Stage G — max characters for a tool description when trimming.
     pub tool_max_desc_chars: usize,
+    /// Strict-safe & `/sub`-safe lazy tool-schema stubbing mode: `"off"` (default everywhere per
+    /// v1.1.1), `"auto"` (stub bulky tools when toolset size/tokens exceed thresholds), or `"mcp"`
+    /// (stub bulky MCP tools whenever at least one is present).
+    pub tool_stub_mode: String,
+    /// Minimum total tool count before `tool_stub_mode = "auto"` activates.
+    pub tool_stub_min_tool_count: usize,
+    /// Minimum total serialized tool-schema tokens before `tool_stub_mode = "auto"` activates.
+    pub tool_stub_min_schema_tokens: usize,
+    /// Minimum individual tool schema tokens required before a tool is eligible for stubbing.
+    pub tool_stub_min_per_tool_tokens: usize,
+    /// Allow `stages::tool_stub` on translated backends (e.g. `/sub` OpenAI/Gemini hops). Default
+    /// `false` so only `EffectiveBackend::AnthropicDirect` is stubbed unless explicitly opted in.
+    pub tool_stub_allow_translated_backends: bool,
     /// Stage T — tool-output compression: window logs / diffs / grep output coming back
     /// from tools (the agent read path). Lossy; off by default.
     pub toolout: bool,
+    /// Cross-turn in-context deduplication and single-hop Myers unified diffs on `LiveTail`
+    /// tool results (`stages::dedup_delta`). Off in `safe`/`lossless`, on in `agent`.
+    pub dedup_delta: bool,
+    /// Minimum raw tokens before Rule B emits a unified diff (`stages::dedup_delta`).
+    pub dedup_delta_min_tokens: usize,
+    /// Maximum `delta_tokens / raw_tokens` ratio allowed for Rule B unified diffs.
+    pub dedup_delta_max_diff_ratio: f32,
+    /// Context lines included around each Myers unified diff hunk.
+    pub dedup_delta_context_lines: usize,
+    /// Cost-gated LiveTail Contextual Compression & Recall stubbing (`stages::ccr`).
+    /// Off in `safe`/`lossless`, on in `agent`.
+    pub ccr: bool,
+    /// Baseline raw-token threshold before `stages::ccr` considers evicting a `LiveTail` tool result.
+    pub ccr_trigger_tokens: usize,
+    /// Context occupancy ratio (`estimated_total_tokens / context_window`) above which
+    /// `stages::ccr` halves `ccr_trigger_tokens` for `LiveTail` candidates only.
+    pub ccr_high_occupancy_ratio: f32,
+    /// Allow CLI shell recall (`llmtrim recall <handle> ...`) when MCP recall tool is absent.
+    pub ccr_allow_cli_recall: bool,
+    /// Expected probability that the agent recalls an evicted CCR payload.
+    pub ccr_expected_recall_prob: f32,
+    /// Expected remaining turns over which kept tokens would be re-read from prompt cache.
+    pub cost_gate_horizon_turns: u16,
+    /// Expected cache rebuilds over the horizon (used for explicit-write backends).
+    pub cost_gate_expected_rebuilds: f32,
+    /// Treat compact shell outputs under `rtk_passthrough_max_tokens` as `PreCompactedShell`
+    /// so `toolout` skips lossy middle-clipping on transparent `rtk` PreToolUse hook outputs.
+    pub assume_rtk_shell: bool,
+    /// Maximum estimated tokens for compact shell passthrough when `assume_rtk_shell = true`.
+    pub rtk_passthrough_max_tokens: usize,
     /// Stage T — upper bound on lines kept per tool-output segment (adaptive-budget cap).
     pub toolout_max_lines: usize,
     /// Stage T — skip tool-output segments shorter than this many lines.
@@ -263,7 +306,25 @@ impl DenseConfig {
             tool_trim_desc: false,
             tool_minify_schema: false,
             tool_max_desc_chars: 300,
+            tool_stub_mode: "off".to_string(),
+            tool_stub_min_tool_count: 24,
+            tool_stub_min_schema_tokens: 8000,
+            tool_stub_min_per_tool_tokens: 400,
+            tool_stub_allow_translated_backends: false,
             toolout: false,
+            dedup_delta: false,
+            dedup_delta_min_tokens: 300,
+            dedup_delta_max_diff_ratio: 0.45,
+            dedup_delta_context_lines: 3,
+            ccr: false,
+            ccr_trigger_tokens: 2500,
+            ccr_high_occupancy_ratio: 0.60,
+            ccr_allow_cli_recall: true,
+            ccr_expected_recall_prob: 0.10,
+            cost_gate_horizon_turns: 10,
+            cost_gate_expected_rebuilds: 0.25,
+            assume_rtk_shell: false,
+            rtk_passthrough_max_tokens: 1200,
             toolout_max_lines: 40,
             toolout_min_lines: 20,
             toolout_template: true,
@@ -411,6 +472,8 @@ impl DenseConfig {
                 // it rides with description trimming — pure win on the tool block agents resend.
                 c.tool_minify_schema = true;
                 c.cache = true;
+                c.dedup_delta = true;
+                c.ccr = true;
                 c.toolout = true; // window log/diff/grep tool results (the agent read path)
                 c.serialize_flatten = true; // dot-flatten nested tool-result JSON
                 c.serialize_buckets = true; // bucket heterogeneous record arrays

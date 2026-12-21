@@ -51,6 +51,7 @@ pub mod pipeline;
 pub mod provider;
 pub mod quality_gate;
 pub mod select;
+pub mod session;
 pub mod stages;
 pub mod tokenizer;
 
@@ -86,6 +87,29 @@ pub struct CompressResult {
 /// one-line change here.
 fn stages_for(_provider: ProviderKind, config: &config::DenseConfig) -> Vec<Box<dyn Transform>> {
     let mut stages: Vec<Box<dyn Transform>> = Vec::new();
+    // Stateful cross-turn dedup & single-hop Myers diffs run before `toolout` so repeat/edited
+    // file reads fold cleanly and anti-deadlock escalations mark pointers exempt downstream.
+    if config.dedup_delta {
+        stages.push(Box::new(stages::DedupDeltaStage {
+            min_tokens: config.dedup_delta_min_tokens,
+            max_diff_token_ratio: config.dedup_delta_max_diff_ratio,
+            context_lines: config.dedup_delta_context_lines,
+            ccr_trigger_tokens: config.ccr_trigger_tokens,
+        }));
+    }
+    // Cost-gated LiveTail CCR runs after `dedup_delta` (respecting anti-deadlock exemptions)
+    // and before `toolout` so large recoverable tool results evict cleanly to recallable stubs.
+    if config.ccr {
+        stages.push(Box::new(stages::CcrStage {
+            trigger_tokens: config.ccr_trigger_tokens,
+            high_occupancy_ratio: config.ccr_high_occupancy_ratio,
+            expected_recall_prob: config.ccr_expected_recall_prob,
+            horizon_turns: config.cost_gate_horizon_turns,
+            expected_rebuilds: config.cost_gate_expected_rebuilds,
+            allow_cli_recall: config.ccr_allow_cli_recall,
+            ..stages::CcrStage::default()
+        }));
+    }
     // Stage T (input, lossy): compress tool outputs (logs/diffs/grep) first, so the
     // structure-aware windowing runs before generic prose pruning sees a giant log.
     if config.toolout {
@@ -176,6 +200,18 @@ fn stages_for(_provider: ProviderKind, config: &config::DenseConfig) -> Vec<Box<
             trim_desc: config.tool_trim_desc,
             minify_schema: config.tool_minify_schema,
             max_desc_chars: config.tool_max_desc_chars,
+        }));
+    }
+    // Strict-safe, /sub-safe lazy tool-schema stubbing (after ToolStage minification and before
+    // OutputControlStage / CacheStage; default off everywhere per v1.1.1).
+    let tool_stub_mode = stages::tool_stub::ToolStubMode::parse(&config.tool_stub_mode);
+    if tool_stub_mode != stages::tool_stub::ToolStubMode::Off {
+        stages.push(Box::new(stages::ToolStubStage {
+            mode: tool_stub_mode,
+            min_tool_count: config.tool_stub_min_tool_count,
+            min_schema_tokens: config.tool_stub_min_schema_tokens,
+            min_per_tool_tokens: config.tool_stub_min_per_tool_tokens,
+            allow_translated_backends: config.tool_stub_allow_translated_backends,
         }));
     }
     // Stage F (output-side): request-shaping output controls (terse / Chain-of-Draft / budget).
@@ -372,6 +408,7 @@ pub fn compress_with_config_model_recovery_passthrough(
     } else {
         config
     };
+    req.set_rtk_passthrough(config.assume_rtk_shell, config.rtk_passthrough_max_tokens);
 
     let stages = stages_for(kind, config);
     let outcome = pipeline::run_gated(
@@ -394,6 +431,150 @@ pub fn compress_with_config_model_recovery_passthrough(
         frozen_input_tokens: outcome.frozen_input_tokens,
         stages: outcome.stages,
         output_shaped: config.output_control || config.output_compact_code,
+    })
+}
+
+/// Result of a stateful compression run including per-block compression provenance for `memo`.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct StatefulCompressResult {
+    pub result: CompressResult,
+    pub block_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
+}
+
+/// Internal stateful entrypoint carrying `live_tail_start`, prior-turn block provenance, and a
+/// [`session::SessionLookup`] host hook without changing public FFI/WASM signatures.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn compress_with_session(
+    input: &str,
+    provider: Option<ProviderKind>,
+    config: &config::DenseConfig,
+    model_override: Option<&str>,
+    live_tail_start: Option<usize>,
+    prior_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
+    toolout_passthrough: Vec<String>,
+    session: &mut dyn session::SessionLookup,
+) -> Result<StatefulCompressResult> {
+    let value: Value = serde_json::from_str(input).context("request body is not valid JSON")?;
+    let kind = match provider {
+        Some(k) => k,
+        None => provider::detect(&value).context(
+            "could not auto-detect provider from request shape; pass --provider openai|anthropic",
+        )?,
+    };
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let counter = tokenizer::counter_for(kind, model.as_deref())?;
+    let adapter = provider::for_kind(kind);
+    let mut req = Request::from_value(kind, value);
+    req.set_model_hint(model_override);
+    req.set_live_tail_start(live_tail_start);
+    req.set_prior_provenance(prior_provenance);
+    req.set_route_context(session.route_context().clone());
+    req.set_toolout_passthrough(toolout_passthrough);
+
+    let routed;
+    let config = if config.auto {
+        routed = config::DenseConfig::preset(route(&req, adapter.as_ref()))
+            .unwrap_or_else(config::DenseConfig::lossless);
+        &routed
+    } else {
+        config
+    };
+    req.set_rtk_passthrough(config.assume_rtk_shell, config.rtk_passthrough_max_tokens);
+
+    // Trust host-declared `RouteContext.recall_cap` for pre-admission: any non-`None`
+    // capability admits handles (e.g. `CliBash` may back `ToolOutputStage` first-arrival
+    // recall even when `ccr_allow_cli_recall == false`, while `CcrStage` enforces
+    // `allow_cli_recall` independently). Read-only subagents (`RecallCapability::None`)
+    // receive zero handles.
+    let can_recall = !matches!(
+        session.route_context().recall_cap,
+        session::RecallCapability::None
+    );
+    if can_recall {
+        let idx = ir::ToolInvocationIndex::from_request(&req);
+        let session_id = session.route_context().session_id.clone();
+        let min_tok = config
+            .dedup_delta_min_tokens
+            .min(config.ccr_trigger_tokens / 2)
+            .max(64);
+        let mut hints = BTreeMap::new();
+        for rec in idx.results() {
+            if let Some(start) = live_tail_start
+                && rec.turn_index < start
+            {
+                continue;
+            }
+            if rec.is_error {
+                continue;
+            }
+            let Some(raw) = req.get_str(&rec.pointer) else {
+                continue;
+            };
+            let est_tokens = raw.len().div_ceil(4);
+            let line_count = raw.lines().count();
+            if est_tokens < min_tok && line_count < config.toolout_min_lines {
+                continue;
+            }
+            if idx.origin_class(
+                &rec.pointer,
+                raw,
+                config.assume_rtk_shell,
+                config.rtk_passthrough_max_tokens,
+            ) == ir::OriginClass::InternalRecall
+            {
+                continue;
+            }
+            let target_hint = rec
+                .invocation
+                .as_ref()
+                .and_then(|i| i.target_key.as_ref())
+                .map(|k| match k {
+                    ir::TargetKey::FileRead { canonical_path, .. } => canonical_path.clone(),
+                    ir::TargetKey::IdempotentTool { tool_name, .. } => tool_name.clone(),
+                });
+            let meta = session::RecoverableMeta {
+                session_id: session_id.clone(),
+                tool_use_id: rec.call_id.clone().unwrap_or_default(),
+                target_hint,
+            };
+            if let Some(handle) = session.store_recoverable(meta, std::sync::Arc::from(raw)) {
+                hints.insert(rec.pointer.clone(), handle);
+            }
+        }
+        req.set_recovery_hints(hints);
+    }
+
+    let stages = stages_for(kind, config);
+    let outcome = pipeline::run_gated(
+        &mut req,
+        adapter.as_ref(),
+        counter.as_ref(),
+        &stages,
+        config.quality_gate,
+    );
+    let block_provenance = req.block_provenance().clone();
+
+    Ok(StatefulCompressResult {
+        result: CompressResult {
+            request_json: req.to_json_string()?,
+            plan: outcome.plan,
+            provider: kind,
+            model,
+            tokenizer_label: counter.label().to_string(),
+            tokenizer_exact: counter.is_exact(),
+            input_tokens_before: outcome.input_tokens_before,
+            input_tokens_after: outcome.input_tokens_after,
+            frozen_input_tokens: outcome.frozen_input_tokens,
+            stages: outcome.stages,
+            output_shaped: config.output_control || config.output_compact_code,
+        },
+        block_provenance,
     })
 }
 
@@ -1091,6 +1272,151 @@ mod tests {
                 "LANE_DELIVERY job=11111111-2222-3333-4444-555555555555 sha256=deadbeef"
             ),
             "clipped last line is not the courier trailer: {shaped}"
+        );
+    }
+
+    struct RecordingSession {
+        route: session::RouteContext,
+        stored: Vec<(session::RecoverableMeta, std::sync::Arc<str>)>,
+    }
+
+    impl session::SessionLookup for RecordingSession {
+        fn route_context(&self) -> &session::RouteContext {
+            &self.route
+        }
+
+        fn prior_block_provenance(
+            &self,
+            _msg_index: usize,
+            _block_idx: u32,
+        ) -> Option<session::BlockProvenance> {
+            None
+        }
+
+        fn store_recoverable(
+            &mut self,
+            meta: session::RecoverableMeta,
+            raw: std::sync::Arc<str>,
+        ) -> Option<String> {
+            let id = format!("r_test_{}", self.stored.len());
+            self.stored.push((meta, raw));
+            Some(id)
+        }
+
+        fn touch_pinned_handles(&mut self, _handle_ids: &[String]) {}
+    }
+
+    #[test]
+    fn compress_with_session_skips_pre_admission_for_tiny_outputs() {
+        // Tiny tool output (< 64 est tokens and < 20 lines) cannot be evicted by dedup_delta,
+        // ccr, or toolout and must not speculatively allocate a RecallStore handle.
+        let tiny = "ok: 3 tests passed\n";
+        assert!(tiny.len().div_ceil(4) < 64);
+        assert!(tiny.lines().count() < 20);
+
+        let input = serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_tiny", "name": "Bash", "input": {"command": "cargo test"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_tiny", "content": tiny}
+                ]}
+            ]
+        })
+        .to_string();
+
+        let cfg = config::DenseConfig::preset("agent").unwrap();
+        let mut sess = RecordingSession {
+            route: session::RouteContext {
+                session_id: "s_tiny".into(),
+                backend: session::EffectiveBackend::AnthropicDirect,
+                recall_cap: session::RecallCapability::McpTool,
+                ..session::RouteContext::default()
+            },
+            stored: Vec::new(),
+        };
+
+        compress_with_session(
+            &input,
+            Some(ProviderKind::Anthropic),
+            &cfg,
+            None,
+            Some(1),
+            BTreeMap::new(),
+            Vec::new(),
+            &mut sess,
+        )
+        .expect("compress_with_session");
+
+        assert!(
+            sess.stored.is_empty(),
+            "tiny output must not call store_recoverable, got {} stored",
+            sess.stored.len()
+        );
+    }
+
+    #[test]
+    fn compress_with_session_trusts_host_cli_bash_recall_cap_even_when_ccr_cli_disabled() {
+        // Host declared `RecallCapability::CliBash` (e.g. for ToolOutputStage first-arrival
+        // recall) while `ccr_allow_cli_recall = false`: pre-admission must still admit non-tiny
+        // outputs, while `CcrStage` independently refrains from emitting a CCR stub.
+        let big_log = (0..260)
+            .map(|i| format!("INFO worker {i:04}: steady-state progress payload alpha beta gamma"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let input = serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_big", "name": "Bash", "input": {"command": "cargo test"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_big", "content": big_log}
+                ]}
+            ]
+        })
+        .to_string();
+
+        let mut cfg = config::DenseConfig::preset("agent").unwrap();
+        cfg.ccr_allow_cli_recall = false;
+
+        let mut sess = RecordingSession {
+            route: session::RouteContext {
+                session_id: "s_cli".into(),
+                backend: session::EffectiveBackend::AnthropicDirect,
+                recall_cap: session::RecallCapability::CliBash,
+                ..session::RouteContext::default()
+            },
+            stored: Vec::new(),
+        };
+
+        let out = compress_with_session(
+            &input,
+            Some(ProviderKind::Anthropic),
+            &cfg,
+            None,
+            Some(1),
+            BTreeMap::new(),
+            Vec::new(),
+            &mut sess,
+        )
+        .expect("compress_with_session");
+
+        assert_eq!(
+            sess.stored.len(),
+            1,
+            "CliBash host capability must still admit non-tiny outputs when ccr_allow_cli_recall=false"
+        );
+        let body: Value = serde_json::from_str(&out.result.request_json).unwrap();
+        let content = body
+            .pointer("/messages/1/content/0/content")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(
+            !content.starts_with("[llmtrim:ccr"),
+            "CcrStage must still honor ccr_allow_cli_recall=false independently: {content}"
         );
     }
 }

@@ -103,6 +103,30 @@ mod imp {
     #[derive(Debug, Deserialize, schemars::JsonSchema)]
     struct StatsArgs {}
 
+    #[derive(Debug, Deserialize, schemars::JsonSchema)]
+    struct RecallQueryArgs {
+        /// Opaque recall handle (`r_<43-base64url>`) returned by compacted tool output.
+        handle: String,
+        /// Optional 1-indexed inclusive line range (e.g. `"1-80"` or `"42"`).
+        #[serde(default)]
+        lines: Option<String>,
+        /// Optional linear-time NFA regex pattern to filter matching lines.
+        #[serde(default)]
+        grep: Option<String>,
+        /// Optional BM25 keyword query to rank and return relevant 32-line chunks.
+        #[serde(default)]
+        query: Option<String>,
+        /// Optional maximum lines to return (clamped server-side to 200).
+        #[serde(default)]
+        max_lines: Option<usize>,
+    }
+
+    #[derive(Debug, Deserialize, schemars::JsonSchema)]
+    struct ToolDescribeArgs {
+        /// Tool name (or `<toolset_hash>:<tool_name>`) to retrieve the full JSON schema for.
+        name: String,
+    }
+
     /// The MCP handler. `db` selects the ledger: `None` is the real one (`Tracker::open`,
     /// honoring `LLMTRIM_DB_PATH`/XDG like every other front-end); `Some(path)` is an
     /// isolated ledger for tests, so the protocol test never writes to the user's real DB.
@@ -194,13 +218,192 @@ mod imp {
             let stats = crate::monitor::stats_json(&tracker, None).map_err(internal)?;
             Ok(CallToolResult::success(vec![ContentBlock::text(stats)]))
         }
+
+        #[tool(
+            description = "Query an ephemeral compacted tool-output recall handle by 1-indexed line range, linear regex (`grep`), or BM25 keyword search (`query`). Returns bounded slices or a deterministic `[llmtrim:recall_expired ...]` hint if expired or unavailable."
+        )]
+        async fn llmtrim_recall_query(
+            &self,
+            Parameters(args): Parameters<RecallQueryArgs>,
+        ) -> Result<CallToolResult, McpError> {
+            if !valid_recall_handle(&args.handle) {
+                return Err(McpError::invalid_params(
+                    "malformed recall handle: expected r_<43-base64url>",
+                    None,
+                ));
+            }
+            let lines = args
+                .lines
+                .as_deref()
+                .map(parse_line_range)
+                .transpose()
+                .map_err(|msg| McpError::invalid_params(msg, None))?;
+
+            let req = crate::recall::RecallQuery {
+                handle: args.handle,
+                lines,
+                grep: args.grep,
+                query: args.query,
+                max_lines: args.max_lines,
+            };
+
+            match request_recall_query_async(&req).await {
+                Ok(result) => {
+                    let payload = serde_json::to_value(&result)
+                        .map_err(|e| internal(anyhow::Error::from(e)))?;
+                    ok_json(&payload)
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("invalid recall grep regex")
+                        || msg.contains("malformed recall handle")
+                    {
+                        return Err(McpError::invalid_params(msg, None));
+                    }
+                    let fallback = daemon_unavailable_recall_result(&req.handle);
+                    let payload = serde_json::to_value(&fallback)
+                        .map_err(|e| internal(anyhow::Error::from(e)))?;
+                    ok_json(&payload)
+                }
+            }
+        }
+
+        #[tool(
+            description = "Retrieve the full JSON schema for a deferred tool by name from the running llmtrim daemon."
+        )]
+        async fn llmtrim_tool_describe(
+            &self,
+            Parameters(args): Parameters<ToolDescribeArgs>,
+        ) -> Result<CallToolResult, McpError> {
+            let name = args.name.trim();
+            if name.is_empty() || name.len() > 1024 {
+                return Err(McpError::invalid_params(
+                    "tool name must be non-empty and at most 1024 bytes",
+                    None,
+                ));
+            }
+            match request_tool_describe_async(name).await {
+                Ok(schema_json) => Ok(CallToolResult::success(vec![ContentBlock::text(
+                    schema_json,
+                )])),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let reason = if msg.contains("unknown tool schema") {
+                        "unknown_tool"
+                    } else {
+                        "daemon_unavailable"
+                    };
+                    ok_json(&tool_describe_unavailable_payload(name, reason, &msg))
+                }
+            }
+        }
     }
 
     #[tool_handler(
         name = "llmtrim",
-        instructions = "llmtrim compresses LLM request payloads with no extra model calls. Use llmtrim_compress for a full request body, llmtrim_compress_text for a single text blob, and llmtrim_stats to read the savings ledger."
+        instructions = "llmtrim compresses LLM request payloads with no extra model calls. Use llmtrim_compress for a full request body, llmtrim_compress_text for a single text blob, llmtrim_stats to read the savings ledger, llmtrim_recall_query to query compacted tool-output handles by lines/grep/BM25, and llmtrim_tool_describe to hydrate full JSON schemas for deferred tools."
     )]
     impl ServerHandler for LlmtrimServer {}
+
+    #[cfg(any(unix, windows))]
+    async fn request_recall_query_async(
+        req: &crate::recall::RecallQuery,
+    ) -> Result<crate::recall::RecallQueryResult> {
+        crate::recall::request_query_async(req).await
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    async fn request_recall_query_async(
+        _req: &crate::recall::RecallQuery,
+    ) -> Result<crate::recall::RecallQueryResult> {
+        anyhow::bail!("recall is unsupported on this platform")
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn request_tool_describe_async(name: &str) -> Result<String> {
+        crate::recall::request_describe_async(name).await
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    async fn request_tool_describe_async(_name: &str) -> Result<String> {
+        anyhow::bail!("recall is unsupported on this platform")
+    }
+
+    fn valid_recall_handle(handle: &str) -> bool {
+        let Some(encoded) = handle.strip_prefix("r_") else {
+            return false;
+        };
+        encoded.len() == 43
+            && encoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    fn parse_line_range(raw: &str) -> std::result::Result<(usize, usize), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("invalid lines range: empty string (expected START-END or N)".to_string());
+        }
+        if let Some((left, right)) = trimmed.split_once('-') {
+            let start = left.trim().parse::<usize>().map_err(|_| {
+                format!("invalid lines range '{raw}': expected 1-indexed START-END or N")
+            })?;
+            let end = right.trim().parse::<usize>().map_err(|_| {
+                format!("invalid lines range '{raw}': expected 1-indexed START-END or N")
+            })?;
+            if start == 0 || end == 0 {
+                return Err(format!(
+                    "invalid lines range '{raw}': line numbers are 1-indexed"
+                ));
+            }
+            if start > end {
+                return Err(format!(
+                    "invalid lines range '{raw}': start ({start}) exceeds end ({end})"
+                ));
+            }
+            Ok((start, end))
+        } else {
+            let line = trimmed.parse::<usize>().map_err(|_| {
+                format!("invalid lines range '{raw}': expected 1-indexed START-END or N")
+            })?;
+            if line == 0 {
+                return Err(format!(
+                    "invalid lines range '{raw}': line numbers are 1-indexed"
+                ));
+            }
+            Ok((line, line))
+        }
+    }
+
+    fn daemon_unavailable_recall_result(handle: &str) -> crate::recall::RecallQueryResult {
+        let hint = format!(
+            r#"[llmtrim:recall_expired handle={handle} reason="daemon_unavailable"]"#
+        );
+        crate::recall::RecallQueryResult {
+            handle: handle.to_owned(),
+            text: hint.clone(),
+            total_lines: 0,
+            returned_lines: 0,
+            ranges: Vec::new(),
+            truncated: false,
+            expired: true,
+            target_hint: None,
+            hint: Some(hint),
+        }
+    }
+
+    fn tool_describe_unavailable_payload(name: &str, reason: &str, error: &str) -> Value {
+        let hint = format!(
+            r#"[llmtrim:tool_describe_unavailable name={name} reason="{reason}"]"#
+        );
+        json!({
+            "name": name,
+            "found": false,
+            "reason": reason,
+            "hint": hint,
+            "error": error,
+        })
+    }
 
     /// Run the engine once against an explicit config. The seam the config-independent
     /// callers use: no file is read, so a caller that already has a config (or a test that
@@ -782,6 +985,55 @@ mod imp {
             let odd_content =
                 json!({ "messages": [{ "role": "user", "content": 42 }] }).to_string();
             assert_eq!(user_content(&odd_content), odd_content);
+        }
+
+        #[test]
+        fn parse_line_range_accepts_valid_and_rejects_invalid() {
+            assert_eq!(parse_line_range("1-80"), Ok((1, 80)));
+            assert_eq!(parse_line_range("42"), Ok((42, 42)));
+            assert_eq!(parse_line_range(" 5 - 12 "), Ok((5, 12)));
+
+            assert!(parse_line_range("").is_err());
+            assert!(parse_line_range("0").is_err());
+            assert!(parse_line_range("0-10").is_err());
+            assert!(parse_line_range("80-1").is_err());
+            assert!(parse_line_range("abc").is_err());
+            assert!(parse_line_range("1-2-3").is_err());
+            assert!(parse_line_range("-5").is_err());
+        }
+
+        #[test]
+        fn valid_recall_handle_checks_prefix_and_length() {
+            assert!(valid_recall_handle(&format!("r_{}", "A".repeat(43))));
+            assert!(valid_recall_handle(&format!("r_{}_-", "a".repeat(41))));
+            assert!(!valid_recall_handle("bad"));
+            assert!(!valid_recall_handle(&format!("r_{}", "A".repeat(42))));
+            assert!(!valid_recall_handle(&format!("r_{}+", "A".repeat(42))));
+        }
+
+        #[test]
+        fn daemon_unavailable_recall_result_has_deterministic_hint() {
+            let handle = format!("r_{}", "Z".repeat(43));
+            let res = daemon_unavailable_recall_result(&handle);
+            assert!(res.expired);
+            assert_eq!(res.returned_lines, 0);
+            let expected =
+                format!(r#"[llmtrim:recall_expired handle={handle} reason="daemon_unavailable"]"#);
+            assert_eq!(res.hint.as_deref(), Some(expected.as_str()));
+            assert_eq!(res.text, expected);
+        }
+
+        #[test]
+        fn tool_describe_unavailable_payload_is_structured() {
+            let payload =
+                tool_describe_unavailable_payload("bash", "daemon_unavailable", "connect timeout");
+            assert_eq!(payload["name"], "bash");
+            assert_eq!(payload["found"], false);
+            assert_eq!(payload["reason"], "daemon_unavailable");
+            assert_eq!(
+                payload["hint"],
+                r#"[llmtrim:tool_describe_unavailable name=bash reason="daemon_unavailable"]"#
+            );
         }
     }
 }
