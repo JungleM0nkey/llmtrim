@@ -386,7 +386,22 @@ impl DenseConfig {
                 .keys()
                 .any(|k| !RUNTIME_ONLY_KEYS.contains(&k.as_str()) && k != "preset")
         {
-            return Ok(Self::auto());
+            let mut auto = Self::auto();
+            if let Some(b) = table
+                .get("assume_rtk_shell")
+                .and_then(toml::Value::as_bool)
+            {
+                auto.assume_rtk_shell = b;
+            }
+            if let Some(n) = table
+                .get("rtk_passthrough_max_tokens")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+            {
+                auto.rtk_passthrough_max_tokens = n;
+            }
+            return Ok(auto);
         }
         value.try_into().context("config does not match the schema")
     }
@@ -611,6 +626,8 @@ pub(crate) const RUNTIME_ONLY_KEYS: &[&str] = &[
     "first_arrival_recall_max_bytes",
     "first_arrival_recall_max_entry_bytes",
     "toolout_passthrough",
+    "assume_rtk_shell",
+    "rtk_passthrough_max_tokens",
 ];
 
 /// The resolved config-file path (`LLMTRIM_CONFIG`, else `$XDG_CONFIG_HOME`/`$HOME/.config` +
@@ -1045,6 +1062,13 @@ pub struct RuntimeConfig {
     /// Env `LLMTRIM_TOOL_OUTPUT` (`passthrough` = all commands, else comma-separated
     /// globs) replaces the file `toolout_passthrough` array.
     pub toolout_passthrough: Vec<String>,
+    /// Treat shell tool outputs up to `rtk_passthrough_max_tokens` as already compacted by an
+    /// upstream `rtk` hook (default false). Env `LLMTRIM_ASSUME_RTK_SHELL` or file
+    /// `assume_rtk_shell`.
+    pub assume_rtk_shell: bool,
+    /// Optional token ceiling override for compact-shell passthrough when `assume_rtk_shell` is
+    /// enabled. Env `LLMTRIM_RTK_PASSTHROUGH_MAX_TOKENS` or file `rtk_passthrough_max_tokens`.
+    pub rtk_passthrough_max_tokens: Option<usize>,
 }
 
 impl RuntimeConfig {
@@ -1164,6 +1188,16 @@ impl RuntimeConfig {
             })
             .filter(|n| *n > 0),
             toolout_passthrough: resolve_toolout_passthrough(&env, file),
+            assume_rtk_shell: env_set("LLMTRIM_ASSUME_RTK_SHELL")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| fbool("assume_rtk_shell"))
+                .unwrap_or(false),
+            rtk_passthrough_max_tokens: env_set("LLMTRIM_RTK_PASSTHROUGH_MAX_TOKENS")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| {
+                    fint("rtk_passthrough_max_tokens").and_then(|n| usize::try_from(n).ok())
+                })
+                .filter(|n| *n > 0),
         }
     }
 }
@@ -3353,10 +3387,26 @@ active = \"off\"
             "no_update_check = true",
             "db_path = \"/tmp/db\"\ncapture_max_mb = 100\nretention_days = 7",
             "toolout_passthrough = [\"*gpt.sh*\"]",
+            "assume_rtk_shell = true",
+            "assume_rtk_shell = true\nrtk_passthrough_max_tokens = 1500",
         ] {
             let c = DenseConfig::from_toml_value(toml::from_str(src).unwrap()).unwrap();
             assert!(c.auto, "runtime-only config `{src}` must keep auto routing");
         }
+        let rtk = DenseConfig::from_toml_value(
+            toml::from_str("assume_rtk_shell = true\nrtk_passthrough_max_tokens = 1500").unwrap(),
+        )
+        .unwrap();
+        assert!(rtk.auto && rtk.assume_rtk_shell && rtk.rtk_passthrough_max_tokens == 1500);
+        let rc = resolve_env(
+            &[
+                ("LLMTRIM_ASSUME_RTK_SHELL", "true"),
+                ("LLMTRIM_RTK_PASSTHROUGH_MAX_TOKENS", "1800"),
+            ],
+            "assume_rtk_shell = false\nrtk_passthrough_max_tokens = 900",
+        );
+        assert!(rc.assume_rtk_shell);
+        assert_eq!(rc.rtk_passthrough_max_tokens, Some(1800));
         // A compression key alongside a runtime key still selects explicit flags (auto off).
         let c = DenseConfig::from_toml_value(
             toml::from_str("capture_dir = \"/tmp/cap\"\nhygiene = false").unwrap(),
