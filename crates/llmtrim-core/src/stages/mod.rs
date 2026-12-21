@@ -17,6 +17,7 @@ pub(crate) mod sizing;
 #[cfg(feature = "skeleton")]
 pub mod skeleton;
 pub(crate) mod tool_schema;
+pub mod tool_stub;
 pub mod toolout;
 pub mod tools;
 
@@ -34,5 +35,6 @@ pub use retrieve::RetrieveStage;
 pub use serialize::SerializeStage;
 #[cfg(feature = "skeleton")]
 pub use skeleton::{MinifyCodeStage, SkeletonStage};
+pub use tool_stub::ToolStubStage;
 pub use toolout::ToolOutputStage;
 pub use tools::ToolStage;

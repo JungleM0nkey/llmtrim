@@ -237,10 +237,22 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Print an ephemeral raw tool result recovered from the running daemon.
+    /// Print an ephemeral raw tool result (or targeted slice/search) recovered from the running daemon.
     Recall {
         /// Opaque handle from recoverable first-arrival shaping (memory-only; five-hour default TTL).
         handle: String,
+        /// 1-indexed inclusive line range to retrieve (e.g. `1-80` or `42`).
+        #[arg(long)]
+        lines: Option<String>,
+        /// Filter lines using a linear-time NFA regex pattern.
+        #[arg(long)]
+        grep: Option<String>,
+        /// Rank and return the most relevant 32-line chunks via Okapi BM25 keywords.
+        #[arg(long)]
+        query: Option<String>,
+        /// Maximum lines to return (clamped server-side to the daemon slice limit, default 200).
+        #[arg(long)]
+        max_lines: Option<usize>,
     },
     /// Stop the background interceptor daemon
     Stop,
@@ -1840,12 +1852,50 @@ fn run() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Commands::Recall { handle } => {
-            let bytes = llmtrim::recall::request(&handle)?;
-            std::io::stdout()
-                .lock()
-                .write_all(&bytes)
-                .context("failed to write stdout")?;
+        Commands::Recall {
+            handle,
+            lines,
+            grep,
+            query,
+            max_lines,
+        } => {
+            if lines.is_none() && grep.is_none() && query.is_none() && max_lines.is_none() {
+                let bytes = llmtrim::recall::request(&handle)?;
+                std::io::stdout()
+                    .lock()
+                    .write_all(&bytes)
+                    .context("failed to write stdout")?;
+            } else {
+                let parsed_lines = lines.as_deref().map(parse_recall_lines).transpose()?;
+                let req = llmtrim::recall::RecallQuery {
+                    handle: handle.clone(),
+                    lines: parsed_lines,
+                    grep,
+                    query,
+                    max_lines,
+                };
+                match llmtrim::recall::request_query(&req) {
+                    Ok(result) => {
+                        if result.expired {
+                            let hint = result.hint.as_deref().unwrap_or(&result.text);
+                            println!("{hint}");
+                        } else if !result.text.is_empty() {
+                            println!("{}", result.text);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("malformed recall handle")
+                            || msg.contains("invalid recall grep regex")
+                        {
+                            return Err(err);
+                        }
+                        println!(
+                            r#"[llmtrim:recall_expired handle={handle} reason="daemon_unavailable"]"#
+                        );
+                    }
+                }
+            }
         }
         Commands::Stop => match llmtrim::daemon::stop()? {
             Some(pid) => {
@@ -2945,6 +2995,38 @@ fn period_flag(daily: bool, weekly: bool, monthly: bool) -> Option<Period> {
     }
 }
 
+fn parse_recall_lines(raw: &str) -> Result<(usize, usize)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("invalid --lines value: empty string (expected START-END or N)");
+    }
+    if let Some((left, right)) = trimmed.split_once('-') {
+        let start = left
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid --lines value '{raw}': expected START-END or N"))?;
+        let end = right
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid --lines value '{raw}': expected START-END or N"))?;
+        if start == 0 || end == 0 {
+            bail!("invalid --lines value '{raw}': line numbers are 1-indexed");
+        }
+        if start > end {
+            bail!("invalid --lines value '{raw}': start ({start}) exceeds end ({end})");
+        }
+        Ok((start, end))
+    } else {
+        let line = trimmed
+            .parse::<usize>()
+            .with_context(|| format!("invalid --lines value '{raw}': expected START-END or N"))?;
+        if line == 0 {
+            bail!("invalid --lines value '{raw}': line numbers are 1-indexed");
+        }
+        Ok((line, line))
+    }
+}
+
 /// Daemon + wiring state for the dashboard's health chain: pidfile liveness, a real TCP
 /// probe of the port, the env-wired port, autostart, version skew, and the age of the
 /// last recorded request (from `summary`) — everything `status` needs to say *why*
@@ -3545,5 +3627,73 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("unknown comparator"), "{err}");
+    }
+
+    #[test]
+    fn parse_recall_lines_handles_ranges_single_lines_and_invalid_inputs() {
+        assert_eq!(parse_recall_lines("1-80").unwrap(), (1, 80));
+        assert_eq!(parse_recall_lines("42").unwrap(), (42, 42));
+        assert_eq!(parse_recall_lines(" 10 - 25 ").unwrap(), (10, 25));
+
+        assert!(parse_recall_lines("80-1").is_err());
+        assert!(parse_recall_lines("abc").is_err());
+        assert!(parse_recall_lines("0").is_err());
+        assert!(parse_recall_lines("0-10").is_err());
+        assert!(parse_recall_lines("").is_err());
+        assert!(parse_recall_lines("-5").is_err());
+        assert!(parse_recall_lines("1-2-3").is_err());
+    }
+
+    #[test]
+    fn recall_cli_parses_bare_handle_and_query_flags() {
+        let bare = Cli::try_parse_from(["llmtrim", "recall", "r_test_handle"])
+            .expect("bare recall command must parse");
+        match bare.command {
+            Commands::Recall {
+                handle,
+                lines,
+                grep,
+                query,
+                max_lines,
+            } => {
+                assert_eq!(handle, "r_test_handle");
+                assert!(lines.is_none());
+                assert!(grep.is_none());
+                assert!(query.is_none());
+                assert!(max_lines.is_none());
+            }
+            _ => panic!("expected Recall command"),
+        }
+
+        let with_flags = Cli::try_parse_from([
+            "llmtrim",
+            "recall",
+            "r_test_handle",
+            "--lines",
+            "1-80",
+            "--grep",
+            "ERROR",
+            "--query",
+            "postgres timeout",
+            "--max-lines",
+            "50",
+        ])
+        .expect("recall with query flags must parse");
+        match with_flags.command {
+            Commands::Recall {
+                handle,
+                lines,
+                grep,
+                query,
+                max_lines,
+            } => {
+                assert_eq!(handle, "r_test_handle");
+                assert_eq!(lines.as_deref(), Some("1-80"));
+                assert_eq!(grep.as_deref(), Some("ERROR"));
+                assert_eq!(query.as_deref(), Some("postgres timeout"));
+                assert_eq!(max_lines, Some(50));
+            }
+            _ => panic!("expected Recall command"),
+        }
     }
 }

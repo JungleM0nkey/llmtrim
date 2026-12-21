@@ -33,10 +33,12 @@ pub use imp::{ca_cert_path, ensure_ca, run, run_supervised};
 
 #[cfg(feature = "intercept")]
 mod imp {
+    use std::collections::BTreeMap;
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::Sender;
+    use std::time::{Duration, Instant};
 
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
@@ -61,10 +63,14 @@ mod imp {
     use rustls::sign::{Signer, SigningKey};
     use rustls::{SignatureAlgorithm, SignatureScheme};
 
-    use crate::tracking::{Record, Tracker};
+    use crate::tracking::{Record, StageSavings, Tracker};
     use llmtrim_core::config::{DenseConfig, RuntimeConfig};
     use llmtrim_core::ir::ProviderKind;
-    use llmtrim_core::memo::Memo;
+    use llmtrim_core::memo::{Memo, PrefixInspection};
+    use llmtrim_core::session::{
+        BlockProvenance, EffectiveBackend, RecallCapability, RecoverableMeta, RouteContext,
+        SessionLookup,
+    };
 
     /// The exact endpoint hosts of every provider in the `llm_providers` registry — the
     /// maintained upstream source of truth. The CA is name-constrained to these (plus their
@@ -349,6 +355,619 @@ mod imp {
             .map(|s| s.split(':').next().unwrap_or(s).to_string())
     }
 
+    /// Deterministic 64-bit FNV-1a hasher (fixed seed across processes and runs) for incoming
+    /// request retry dedup and canonical toolset hashing.
+    struct Fnv1a64(u64);
+
+    impl Fnv1a64 {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0100_0000_01b3;
+
+        fn new() -> Self {
+            Self(Self::OFFSET_BASIS)
+        }
+
+        fn update(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(Self::PRIME);
+            }
+        }
+
+        fn update_len_prefixed(&mut self, bytes: &[u8]) {
+            self.update(&(bytes.len() as u64).to_le_bytes());
+            self.update(bytes);
+        }
+
+        fn finish(self) -> u64 {
+            self.0
+        }
+    }
+
+    /// Deterministic hash of the raw **incoming** request bytes (before compression and before
+    /// CSPRNG recall-handle admission, so retries with fresh `r_...` handles still match).
+    fn hash_incoming_request(raw_bytes: &[u8]) -> u64 {
+        let mut h = Fnv1a64::new();
+        h.update(raw_bytes);
+        h.finish()
+    }
+
+    /// Recursively hash a JSON value in canonical key-sorted order, ignoring `cache_control`.
+    fn hash_canonical_json_no_cache_control(v: &Value, h: &mut Fnv1a64) {
+        match v {
+            Value::Null => h.update(b"N"),
+            Value::Bool(b) => h.update(if *b { b"T" } else { b"F" }),
+            Value::Number(n) => {
+                h.update(b"#");
+                h.update_len_prefixed(n.to_string().as_bytes());
+            }
+            Value::String(s) => {
+                h.update(b"S");
+                h.update_len_prefixed(s.as_bytes());
+            }
+            Value::Array(arr) => {
+                h.update(b"[");
+                h.update(&(arr.len() as u64).to_le_bytes());
+                for item in arr {
+                    hash_canonical_json_no_cache_control(item, h);
+                }
+            }
+            Value::Object(map) => {
+                let mut entries: Vec<(&str, &Value)> = map
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "cache_control")
+                    .map(|(k, val)| (k.as_str(), val))
+                    .collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                h.update(b"{");
+                h.update(&(entries.len() as u64).to_le_bytes());
+                for (k, val) in entries {
+                    h.update_len_prefixed(k.as_bytes());
+                    hash_canonical_json_no_cache_control(val, h);
+                }
+            }
+        }
+    }
+
+    /// Canonical deterministic hash of `(name, schema)` across `request["tools"]`, ignoring
+    /// ephemeral `cache_control` markers. Returns `0` when no tools are present.
+    fn full_toolset_hash(tools: Option<&Value>) -> u64 {
+        let Some(arr) = tools.and_then(Value::as_array) else {
+            return 0;
+        };
+        if arr.is_empty() {
+            return 0;
+        }
+        let mut h = Fnv1a64::new();
+        let mut count = 0u64;
+        for tool in arr {
+            if let Some(decls) = tool
+                .get("functionDeclarations")
+                .and_then(Value::as_array)
+            {
+                for decl in decls {
+                    let name = decl.get("name").and_then(Value::as_str).unwrap_or("");
+                    let schema = decl.get("parameters").unwrap_or(&Value::Null);
+                    h.update_len_prefixed(name.as_bytes());
+                    hash_canonical_json_no_cache_control(schema, &mut h);
+                    count += 1;
+                }
+            } else if let Some(func) = tool.get("function").filter(|v| v.is_object()) {
+                let name = func.get("name").and_then(Value::as_str).unwrap_or("");
+                let schema = func
+                    .get("parameters")
+                    .or_else(|| func.get("input_schema"))
+                    .unwrap_or(&Value::Null);
+                h.update_len_prefixed(name.as_bytes());
+                hash_canonical_json_no_cache_control(schema, &mut h);
+                count += 1;
+            } else {
+                let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+                let schema = tool
+                    .get("input_schema")
+                    .or_else(|| tool.get("parameters"))
+                    .unwrap_or(&Value::Null);
+                h.update_len_prefixed(name.as_bytes());
+                hash_canonical_json_no_cache_control(schema, &mut h);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        let digest = h.finish();
+        if digest == 0 { 1 } else { digest }
+    }
+
+    /// Extract raw `(key, schema_json)` pairs from `request["tools"]` so `RecallStore` can serve
+    /// `DESCRIBE` IPC queries by either `<toolset_hash>:<name>` or bare `<name>`.
+    fn extract_tool_schemas_for_store(value: &Value, toolset_hash: u64) -> Vec<(String, String)> {
+        let Some(arr) = value.get("tools").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut push_entry = |name: &str, schema_val: &Value| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Ok(json) = serde_json::to_string(schema_val) {
+                let key = if toolset_hash != 0 {
+                    format!("{toolset_hash:016x}:{trimmed}")
+                } else {
+                    trimmed.to_string()
+                };
+                out.push((key, json));
+            }
+        };
+        for tool in arr {
+            if let Some(decls) = tool
+                .get("functionDeclarations")
+                .and_then(Value::as_array)
+            {
+                for decl in decls {
+                    if let Some(name) = decl.get("name").and_then(Value::as_str) {
+                        push_entry(name, decl);
+                    }
+                }
+            } else if let Some(func) = tool.get("function").filter(|v| v.is_object()) {
+                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                    push_entry(name, tool);
+                }
+            } else if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                push_entry(name, tool);
+            }
+        }
+        out
+    }
+
+    const TOOL_STUB_BREAKER_TTL: Duration = Duration::from_secs(30 * 60);
+    const TOOL_STUB_BREAKER_CAPACITY: usize = 256;
+
+    /// Backend-scoped HTTP 400/422 circuit breaker for `tool_stub`.
+    ///
+    /// Keyed by `(EffectiveBackend, full_toolset_hash)` so an upstream validation failure on one
+    /// backend (e.g. Codex / OpenAiCompatible) disables `tool_stub` for that `(backend, toolset)`
+    /// for 30 minutes without affecting `AnthropicDirect` or different toolsets.
+    #[derive(Debug)]
+    struct ToolStubCircuitBreaker {
+        ttl: Duration,
+        capacity: usize,
+        entries: std::collections::HashMap<(EffectiveBackend, u64), Instant>,
+    }
+
+    impl ToolStubCircuitBreaker {
+        fn new() -> Self {
+            Self::with_limits(TOOL_STUB_BREAKER_TTL, TOOL_STUB_BREAKER_CAPACITY)
+        }
+
+        fn with_limits(ttl: Duration, capacity: usize) -> Self {
+            Self {
+                ttl,
+                capacity,
+                entries: std::collections::HashMap::new(),
+            }
+        }
+
+        fn is_open(&mut self, backend: EffectiveBackend, toolset_hash: u64) -> bool {
+            self.is_open_at(backend, toolset_hash, Instant::now())
+        }
+
+        fn is_open_at(
+            &mut self,
+            backend: EffectiveBackend,
+            toolset_hash: u64,
+            now: Instant,
+        ) -> bool {
+            if toolset_hash == 0 {
+                return false;
+            }
+            let key = (backend, toolset_hash);
+            match self.entries.get(&key).copied() {
+                Some(opened_at) if now.saturating_duration_since(opened_at) < self.ttl => true,
+                Some(_) => {
+                    self.entries.remove(&key);
+                    false
+                }
+                None => false,
+            }
+        }
+
+        fn open(&mut self, backend: EffectiveBackend, toolset_hash: u64) {
+            self.open_at(backend, toolset_hash, Instant::now());
+        }
+
+        fn open_at(&mut self, backend: EffectiveBackend, toolset_hash: u64, now: Instant) {
+            if toolset_hash == 0 || self.capacity == 0 {
+                return;
+            }
+            self.entries
+                .retain(|_, opened_at| now.saturating_duration_since(*opened_at) < self.ttl);
+            let key = (backend, toolset_hash);
+            if !self.entries.contains_key(&key)
+                && self.entries.len() >= self.capacity
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest);
+            }
+            self.entries.insert(key, now);
+        }
+    }
+
+    const RETRY_DEDUP_SLOTS: usize = 64;
+    const RETRY_DEDUP_WINDOW: Duration = Duration::from_secs(120);
+
+    /// Bounded 64-slot ring buffer deduplicating committed `200 OK` per-stage savings attribution
+    /// by raw incoming request hash within a 2-minute window.
+    #[derive(Debug)]
+    struct RetryDedupRing {
+        slots: [Option<(u64, Instant)>; RETRY_DEDUP_SLOTS],
+        cursor: usize,
+        window: Duration,
+    }
+
+    impl RetryDedupRing {
+        fn new() -> Self {
+            Self::with_window(RETRY_DEDUP_WINDOW)
+        }
+
+        fn with_window(window: Duration) -> Self {
+            Self {
+                slots: [None; RETRY_DEDUP_SLOTS],
+                cursor: 0,
+                window,
+            }
+        }
+
+        /// Returns `true` if `incoming_req_hash` was NOT already committed within `window` (and
+        /// records it in the ring); returns `false` for a duplicate retry within `window`.
+        fn check_and_record(&mut self, incoming_req_hash: u64) -> bool {
+            self.check_and_record_at(incoming_req_hash, Instant::now())
+        }
+
+        fn check_and_record_at(&mut self, incoming_req_hash: u64, now: Instant) -> bool {
+            for slot in self.slots.iter().flatten() {
+                if slot.0 == incoming_req_hash
+                    && now.saturating_duration_since(slot.1) < self.window
+                {
+                    return false;
+                }
+            }
+            self.slots[self.cursor] = Some((incoming_req_hash, now));
+            self.cursor = (self.cursor + 1) % RETRY_DEDUP_SLOTS;
+            true
+        }
+    }
+
+    /// Ledger channel payload pairing a `Record` with optional committed v1.1 per-stage savings.
+    /// Derefs to `Record` so existing record assertions stay ergonomic.
+    #[derive(Debug, Clone)]
+    struct LedgerWrite {
+        record: Record,
+        stages: Option<StageSavings>,
+    }
+
+    impl LedgerWrite {
+        fn record_only(record: Record) -> Self {
+            Self {
+                record,
+                stages: None,
+            }
+        }
+
+        fn with_stages(record: Record, stages: Option<StageSavings>) -> Self {
+            let stages = stages.filter(|s| !s.is_empty());
+            Self { record, stages }
+        }
+    }
+
+    impl std::ops::Deref for LedgerWrite {
+        type Target = Record;
+
+        fn deref(&self) -> &Self::Target {
+            &self.record
+        }
+    }
+
+    /// Deferred memo commit built during `compress_blocking` and committed to `Memo` ONLY after
+    /// the upstream commits content (first SSE content frame or successful non-streaming 2xx).
+    #[derive(Clone)]
+    struct DeferredMemoCommit {
+        salt: Vec<u8>,
+        original: Arc<Value>,
+        forwarded: Arc<Value>,
+        block_provenance: BTreeMap<(usize, u32), BlockProvenance>,
+    }
+
+    impl DeferredMemoCommit {
+        fn commit(self, memo: &Memo) {
+            llmtrim_core::memo::record_with_provenance(
+                memo,
+                &self.salt,
+                &self.original,
+                &self.forwarded,
+                &self.block_provenance,
+            );
+        }
+    }
+
+    /// Route inputs resolved before compression so `compress_with_session` sees the true
+    /// downstream backend, recall/describe capabilities, pricing ratios, and circuit breaker.
+    #[derive(Clone, Default)]
+    struct RouteHint {
+        sub: Option<crate::reroute::SubProvider>,
+        backend_hint: Option<String>,
+        target_model: Option<String>,
+        request_route: Option<crate::reroute::route::RequestRoute>,
+        tool_stub_breaker: Option<Arc<Mutex<ToolStubCircuitBreaker>>>,
+    }
+
+    /// Resolve the effective downstream backend accounting for `ProviderKind`, all 4
+    /// `SubProvider` variants (`Codex`, `Grok`, `Kimi`, `CliProxy`), CLIProxyAPI backend hints,
+    /// target model ids, and per-request `<!-- llmtrim-route-v1:... -->` route markers.
+    fn resolve_effective_backend(
+        kind: ProviderKind,
+        sub: Option<crate::reroute::SubProvider>,
+        backend_hint: Option<&str>,
+        target_model: Option<&str>,
+        request_route: Option<&crate::reroute::route::RequestRoute>,
+    ) -> EffectiveBackend {
+        let effective_sub = request_route.map(|r| r.provider).or(sub);
+        let effective_model = request_route
+            .and_then(|r| r.model.as_deref())
+            .or(target_model);
+
+        if let Some(sub_provider) = effective_sub {
+            return match sub_provider {
+                crate::reroute::SubProvider::Codex
+                | crate::reroute::SubProvider::Grok
+                | crate::reroute::SubProvider::Kimi => EffectiveBackend::OpenAiCompatible,
+                crate::reroute::SubProvider::CliProxy => {
+                    let hint = backend_hint.map(str::to_ascii_lowercase);
+                    let model = effective_model.map(str::to_ascii_lowercase);
+                    if let Some(ref h) = hint {
+                        if matches!(h.as_str(), "gemini" | "antigravity" | "aistudio") {
+                            return EffectiveBackend::GeminiCompatible;
+                        }
+                        if h == "vertex" {
+                            if model
+                                .as_deref()
+                                .is_some_and(|m| m.starts_with("claude"))
+                            {
+                                return EffectiveBackend::AnthropicDirect;
+                            }
+                            return EffectiveBackend::GeminiCompatible;
+                        }
+                        if matches!(h.as_str(), "claude" | "anthropic") {
+                            return EffectiveBackend::AnthropicDirect;
+                        }
+                        if matches!(
+                            h.as_str(),
+                            "codex" | "chatgpt" | "openai" | "grok" | "xai" | "x-ai" | "kimi"
+                                | "moonshot" | "qwen" | "copilot" | "github"
+                        ) {
+                            return EffectiveBackend::OpenAiCompatible;
+                        }
+                    }
+                    if let Some(ref m) = model
+                        && m.starts_with("gemini")
+                    {
+                        return EffectiveBackend::GeminiCompatible;
+                    }
+                    EffectiveBackend::OpenAiCompatible
+                }
+            };
+        }
+
+        match kind {
+            ProviderKind::Anthropic => EffectiveBackend::AnthropicDirect,
+            ProviderKind::OpenAi => EffectiveBackend::OpenAiCompatible,
+            ProviderKind::Google => EffectiveBackend::GeminiCompatible,
+        }
+    }
+
+    /// True if `value["tools"]` advertises any tool whose name is in `names` (Anthropic,
+    /// OpenAI Chat, OpenAI Responses, and Gemini wire shapes).
+    fn has_tool_named(value: &Value, names: &[&str]) -> bool {
+        let Some(arr) = value.get("tools").and_then(Value::as_array) else {
+            return false;
+        };
+        arr.iter().any(|tool| {
+            if let Some(decls) = tool
+                .get("functionDeclarations")
+                .and_then(Value::as_array)
+            {
+                return decls.iter().any(|d| {
+                    d.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| names.contains(&n))
+                });
+            }
+            tool.get("name")
+                .or_else(|| tool.pointer("/function/name"))
+                .and_then(Value::as_str)
+                .is_some_and(|n| names.contains(&n))
+        })
+    }
+
+    /// Detect how the agent on this request can recover an evicted CCR payload.
+    fn detect_recall_capability(value: &Value, allow_cli_recall: bool) -> RecallCapability {
+        if has_tool_named(
+            value,
+            &["llmtrim_recall_query", "mcp__llmtrim__llmtrim_recall_query"],
+        ) {
+            RecallCapability::McpTool
+        } else if allow_cli_recall && has_recall_command_tool(value) {
+            RecallCapability::CliBash
+        } else {
+            RecallCapability::None
+        }
+    }
+
+    /// True when the agent advertises `llmtrim_tool_describe` in `request["tools"]`.
+    fn detect_tool_describe_available(value: &Value) -> bool {
+        has_tool_named(
+            value,
+            &[
+                "llmtrim_tool_describe",
+                "mcp__llmtrim__llmtrim_tool_describe",
+            ],
+        )
+    }
+
+    /// Convert pricing lookup (`monitor::rates_for`) into `(first_turn, cache_write, cache_read)`
+    /// ratios relative to `input` when `input > 0.0`, else `None`.
+    fn cache_rates_for(
+        backend: EffectiveBackend,
+        kind: ProviderKind,
+        model: Option<&str>,
+    ) -> Option<(f32, f32, f32)> {
+        let pricing_provider = match backend {
+            EffectiveBackend::AnthropicDirect => "anthropic",
+            EffectiveBackend::OpenAiCompatible => "openai",
+            EffectiveBackend::GeminiCompatible => "google",
+            EffectiveBackend::Unknown => kind.as_str(),
+        };
+        let rates = crate::monitor::rates_for(pricing_provider, model);
+        if rates.input > 0.0 {
+            let cache_write = (rates.cache_write / rates.input) as f32;
+            let cache_read = (rates.cache_read / rates.input) as f32;
+            let first_turn = if cache_write > 0.0 { cache_write } else { 1.0 };
+            Some((first_turn, cache_write, cache_read))
+        } else {
+            None
+        }
+    }
+
+    /// Resolve per-request `RouteContext` and `toolset_hash`.
+    fn resolve_route_context(
+        value: &Value,
+        kind: ProviderKind,
+        session_id: String,
+        allow_cli_recall: bool,
+        model_override: Option<&str>,
+        hint: &RouteHint,
+    ) -> (RouteContext, u64) {
+        let body_model = value.get("model").and_then(Value::as_str);
+        let effective_model = hint
+            .request_route
+            .as_ref()
+            .and_then(|r| r.model.as_deref())
+            .or(hint.target_model.as_deref())
+            .or(model_override)
+            .or(body_model);
+        let backend = resolve_effective_backend(
+            kind,
+            hint.sub,
+            hint.backend_hint.as_deref(),
+            effective_model,
+            hint.request_route.as_ref(),
+        );
+        let toolset_hash = full_toolset_hash(value.get("tools"));
+        let tool_stub_circuit_open = hint
+            .tool_stub_breaker
+            .as_ref()
+            .and_then(|b| b.lock().ok().map(|mut g| g.is_open(backend, toolset_hash)))
+            .unwrap_or(false);
+        let recall_cap = detect_recall_capability(value, allow_cli_recall);
+        let tool_describe_available = detect_tool_describe_available(value);
+        let cache_rates = cache_rates_for(backend, kind, effective_model);
+        (
+            RouteContext {
+                session_id,
+                backend,
+                recall_cap,
+                tool_describe_available,
+                tool_stub_circuit_open,
+                cache_rates,
+            },
+            toolset_hash,
+        )
+    }
+
+    /// Compute v1.1 per-stage token savings from `CompressResult.stages`.
+    fn compute_stage_savings(stages: &[llmtrim_core::pipeline::StageReport]) -> StageSavings {
+        let mut out = StageSavings::default();
+        for s in stages {
+            if !s.applied {
+                continue;
+            }
+            let saved = s.tokens_before.0.saturating_sub(s.tokens_after.0) as i64;
+            match s.name.as_str() {
+                "dedup_delta" => out.dedup_delta = out.dedup_delta.saturating_add(saved),
+                "ccr" => out.ccr = out.ccr.saturating_add(saved),
+                "tool_stub" => out.tool_stub = out.tool_stub.saturating_add(saved),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Holds raw retry/failover buffers and the deferred memo commit across an SSE `200 OK`
+    /// stream until the first content frame commits (never dropping buffers on raw HTTP `200 OK`
+    /// headers while pre-commit SSE error frames can still arrive).
+    struct PreCommitState {
+        memo: Arc<Memo>,
+        deferred_memo: Option<DeferredMemoCommit>,
+        original: Option<OriginalRequest>,
+        fallback: Option<FallbackInfo>,
+        reroute_replay: Option<RerouteReplay>,
+        committed: bool,
+        failed_pre_commit: bool,
+        provider: ProviderKind,
+        seen: Vec<u8>,
+    }
+
+    impl PreCommitState {
+        const MAX_PEEK_BYTES: usize = 64 * 1024;
+
+        #[cfg(test)]
+        fn has_retry_buffers(&self) -> bool {
+            self.original.is_some()
+                || self.fallback.is_some()
+                || self.reroute_replay.is_some()
+        }
+
+        #[cfg(test)]
+        fn is_committed(&self) -> bool {
+            self.committed
+        }
+
+        fn release_buffers(&mut self) {
+            self.original = None;
+            self.fallback = None;
+            self.reroute_replay = None;
+            self.seen.clear();
+            self.seen.shrink_to_fit();
+        }
+
+        fn observe_chunk(&mut self, chunk: &[u8]) {
+            if self.committed || self.failed_pre_commit {
+                return;
+            }
+            if self.seen.len() < Self::MAX_PEEK_BYTES {
+                let take = (Self::MAX_PEEK_BYTES - self.seen.len()).min(chunk.len());
+                self.seen.extend_from_slice(&chunk[..take]);
+            }
+            if is_sub_fallback_body(&self.seen) {
+                self.failed_pre_commit = true;
+                self.deferred_memo = None;
+                return;
+            }
+            if sse_provider_committed_content(self.provider, &self.seen) {
+                self.committed = true;
+                if let Some(m) = self.deferred_memo.take() {
+                    m.commit(&self.memo);
+                }
+                self.release_buffers();
+            }
+        }
+    }
+
     /// Input-side data for a compressed request, held between `handle_request` and
     /// `handle_response` (the handler is cloned per request, so this is per request/response
     /// pair) so the response can attach the measured output tokens.
@@ -392,6 +1011,47 @@ mod imp {
         /// order) if the current one fails before committing content to the client. `None` for
         /// every ordinary turn.
         compact: Option<CompactAttempt>,
+        /// Effective downstream backend resolved for this request.
+        effective_backend: EffectiveBackend,
+        /// Canonical hash of `(name, schema)` across `request["tools"]` ignoring `cache_control`.
+        toolset_hash: u64,
+        /// True when `tool_stub` applied on this request (gates the HTTP 400/422 circuit breaker).
+        tool_stub_ran: bool,
+        /// Deferred memo commit applied only once the upstream commits content / 2xx.
+        deferred_memo: Option<DeferredMemoCommit>,
+        /// Per-stage v1.1 savings to attribute on committed 2xx completion.
+        stage_savings: StageSavings,
+        /// Hash of the raw incoming request body for `RetryDedupRing` in `Finalize`.
+        incoming_req_hash: Option<u64>,
+    }
+
+    impl Pending {
+        /// Drop raw HTTP 400 / failover retry buffers once the upstream has committed content
+        /// (or immediately on non-streaming `200 OK`).
+        fn release_retry_buffers(&mut self) {
+            self.original = None;
+            self.fallback = None;
+            if let Some(ref mut reroute) = self.reroute {
+                reroute.replay = None;
+            }
+        }
+
+        /// Move raw retry buffers and deferred memo commit into a [`PreCommitState`] for SSE
+        /// streams that have not yet seen a committed content frame.
+        fn take_pre_commit_state(&mut self, memo: Arc<Memo>) -> PreCommitState {
+            let reroute_replay = self.reroute.as_mut().and_then(|r| r.replay.take());
+            PreCommitState {
+                memo,
+                deferred_memo: self.deferred_memo.take(),
+                original: self.original.take(),
+                fallback: self.fallback.take(),
+                reroute_replay,
+                committed: false,
+                failed_pre_commit: false,
+                provider: self.provider,
+                seen: Vec::new(),
+            }
+        }
     }
 
     /// Compact-model retry state attached to a [`Pending`] (see its `compact` field). Holds
@@ -555,6 +1215,46 @@ mod imp {
         })
     }
 
+    /// Provider-aware SSE committed-content check (used for deferred memo commit and retry-buffer
+    /// release once the upstream stream commits non-error output).
+    fn sse_provider_committed_content(provider: ProviderKind, body: &[u8]) -> bool {
+        match provider {
+            ProviderKind::Anthropic => sse_committed_content(body),
+            ProviderKind::OpenAi => {
+                let text = String::from_utf8_lossy(body);
+                text.lines().any(|line| {
+                    let Some(data) = line.trim_start().strip_prefix("data:") else {
+                        return false;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        return false;
+                    }
+                    serde_json::from_str::<Value>(data).is_ok_and(|value| {
+                        let ty = value.get("type").and_then(Value::as_str);
+                        if matches!(ty, Some("error" | "response.failed")) {
+                            return false;
+                        }
+                        value.get("choices").is_some()
+                            || ty.is_some_and(|t| t.starts_with("response."))
+                    })
+                })
+            }
+            ProviderKind::Google => {
+                let text = String::from_utf8_lossy(body);
+                text.lines().any(|line| {
+                    let Some(data) = line.trim_start().strip_prefix("data:") else {
+                        return false;
+                    };
+                    let data = data.trim();
+                    serde_json::from_str::<Value>(data).is_ok_and(|value| {
+                        value.get("candidates").is_some() && value.get("error").is_none()
+                    })
+                })
+            }
+        }
+    }
+
     /// A verbatim copy of the client's request, for replay-on-error.
     #[derive(Clone)]
     struct OriginalRequest {
@@ -626,12 +1326,14 @@ mod imp {
     /// still be failed over) or commits content (`message_start`/`content_block_*` — from there on
     /// the client owns a partial answer and the rest streams through untouched). A transport
     /// failure before any content is treated as a failed turn too: a dropped Anthropic connection
-    /// is exactly what the chain exists for.
-    async fn probe_sse_head(body: Body) -> Result<Body, ()> {
+    /// is exactly what the chain exists for. Returns `(stream, committed)` so the caller knows
+    /// whether content actually committed (vs quiet EOF).
+    async fn probe_sse_head(body: Body) -> Result<(Body, bool), ()> {
         use hudsucker::futures::StreamExt;
         let mut stream = BodyStream::new(body);
         let mut head: Vec<Bytes> = Vec::new();
         let mut seen = Vec::<u8>::new();
+        let mut committed = false;
         while let Some(frame) = stream.next().await {
             let Ok(frame) = frame else {
                 return Err(());
@@ -645,6 +1347,7 @@ mod imp {
                 return Err(());
             }
             if sse_committed_content(&seen) {
+                committed = true;
                 break;
             }
         }
@@ -655,7 +1358,7 @@ mod imp {
                 Err(e) => Some(Err(e)),
             })
         });
-        Ok(Body::from_stream(head.chain(rest)))
+        Ok((Body::from_stream(head.chain(rest)), committed))
     }
 
     /// A JSON body response (used for the local `count_tokens` answer on the reroute path).
@@ -875,7 +1578,7 @@ mod imp {
     /// (or when the session is already blocked pending `/compact`). Never retries or compresses.
     fn context_limit_guard_response(
         pending: Option<Pending>,
-        ledger: &Sender<Record>,
+        ledger: &Sender<LedgerWrite>,
         breakdown: &Sender<BreakdownPayload>,
     ) -> Response<Body> {
         let message = crate::reroute::context_limit::GUARD_MESSAGE;
@@ -1244,7 +1947,7 @@ mod imp {
     fn empty_completion_error_response(
         pending: Pending,
         info: &RerouteInfo,
-        ledger: &Sender<Record>,
+        ledger: &Sender<LedgerWrite>,
         breakdown_ledger: &Sender<BreakdownPayload>,
         detail: &str,
     ) -> Response<Body> {
@@ -1897,10 +2600,13 @@ mod imp {
     /// Expand the model's shorthand answer back to normal output using the request's plan,
     /// rewrite it into the response JSON, and record the (shorthand-billed) output tokens.
     /// Returns the rewritten body, or the original on any parse failure.
-    fn rehydrate_response(bytes: &[u8], p: &Pending, ledger: &Sender<Record>) -> Vec<u8> {
+    fn rehydrate_response(bytes: &[u8], p: &Pending, ledger: &Sender<LedgerWrite>) -> Vec<u8> {
         let original = bytes.to_vec();
         let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-            let _ = ledger.send(record_from(p.clone(), ResponseUsage::default()));
+            let _ = ledger.send(LedgerWrite::record_only(record_from(
+                p.clone(),
+                ResponseUsage::default(),
+            )));
             return original;
         };
         let answer = llmtrim_core::provider::for_kind(p.provider).answer_text(&json);
@@ -1915,13 +2621,13 @@ mod imp {
         {
             set_answer(&mut json, p.provider, &expanded);
         }
-        let _ = ledger.send(record_from(
+        let _ = ledger.send(LedgerWrite::record_only(record_from(
             p.clone(),
             ResponseUsage {
                 output_after: out_tok,
                 ..Default::default()
             },
-        ));
+        )));
         serde_json::to_vec(&json).unwrap_or(original)
     }
 
@@ -1953,7 +2659,7 @@ mod imp {
     #[derive(Clone)]
     struct Interceptor {
         config: Arc<DenseConfig>,
-        ledger: Sender<Record>,
+        ledger: Sender<LedgerWrite>,
         /// Companion channel for breakdown per-source attribution payloads, drained by the same
         /// ledger thread. Separate from `ledger` so the `compressions` write path is untouched.
         breakdown_ledger: Sender<BreakdownPayload>,
@@ -1967,6 +2673,12 @@ mod imp {
         memo: Arc<Memo>,
         /// Same daemon-owned store served by the local recall IPC endpoint.
         recall: Option<crate::recall::SharedStore>,
+        /// Backend-scoped HTTP 400/422 circuit breaker for `tool_stub`, shared across handler
+        /// clones.
+        tool_stub_breaker: Arc<Mutex<ToolStubCircuitBreaker>>,
+        /// 64-slot ring buffer deduplicating committed `200 OK` per-stage savings attribution by
+        /// raw incoming request hash within a 2-minute window.
+        retry_dedup: Arc<Mutex<RetryDedupRing>>,
         /// The compressed request awaiting its response (set in `handle_request`).
         pending: Option<Pending>,
         /// Whether this request asked for a streamed reply (set in `handle_request`, read by
@@ -2018,7 +2730,7 @@ mod imp {
                 }
                 let mut r = record_from(p, ResponseUsage::default());
                 r.outcome = Some("empty_stream".into());
-                let _ = self.ledger.send(r);
+                let _ = self.ledger.send(LedgerWrite::record_only(r));
             }
         }
     }
@@ -2112,15 +2824,24 @@ mod imp {
                     log_upstream_transport_failure(self.pending.as_ref(), &cause, "retry");
                     let fetched = fetch_original_with(&self.http, &original).await;
                     if let Some((status, content_type, body)) = fetched {
-                        let pending = self.pending.take().expect("pending present above");
+                        let mut pending = self.pending.take().expect("pending present above");
                         if (200..300).contains(&status) {
+                            // Retried with the uncompressed original body: do not attribute
+                            // compression stage savings or commit the compressed memo entry.
+                            pending.input_after = pending.input_before;
+                            pending.output_shaped = false;
+                            pending.stage_savings = StageSavings::default();
+                            pending.deferred_memo = None;
+                            pending.release_retry_buffers();
                             note_session_accepted(&pending);
                             let _finalize = Finalize::new(
                                 Arc::new(Mutex::new(body.clone())),
                                 Some(pending),
                                 self.ledger.clone(),
                                 self.breakdown_ledger.clone(),
-                            );
+                            )
+                            .with_http_success(true)
+                            .with_retry_dedup(self.retry_dedup.clone());
                             return buffered_response(status, content_type, body);
                         }
                         // Got a real non-2xx: record via Finalize (output unknown) and relay.
@@ -2141,7 +2862,9 @@ mod imp {
                 if let Some(x) = build_breakdown(&p, &ResponseUsage::default()) {
                     let _ = self.breakdown_ledger.send(x);
                 }
-                let _ = self.ledger.send(record_transport_reset(p));
+                let _ = self
+                    .ledger
+                    .send(LedgerWrite::record_only(record_transport_reset(p)));
             }
             eprintln!(
                 "llmtrim: upstream request failed ({cause}) — reported to the client as a retryable error"
@@ -2277,8 +3000,10 @@ mod imp {
                         return self.reroute_count_tokens(req).await;
                     }
                     if req.method() == Method::POST && path_kind == AnthropicApiPath::Messages {
+                        let provider_sub = route.provider;
+                        let explicit = route.model.clone();
                         return self
-                            .reroute_messages(req, route.provider, route.model)
+                            .reroute_messages(req, provider_sub, explicit, Some(route), None)
                             .await;
                     }
                 } else if !window_disabled && (!self.sub_fallback || window_sub.is_some()) {
@@ -2289,7 +3014,9 @@ mod imp {
                             return self.reroute_count_tokens(req).await;
                         }
                         if req.method() == Method::POST && path_kind == AnthropicApiPath::Messages {
-                            return self.reroute_messages(req, sub, window_model_pin).await;
+                            return self
+                                .reroute_messages(req, sub, window_model_pin, None, None)
+                                .await;
                         }
                     }
                 } else if !window_disabled
@@ -2312,6 +3039,8 @@ mod imp {
                                     req,
                                     crate::reroute::SubProvider::CliProxy,
                                     window_model_pin,
+                                    None,
+                                    fallback_arm,
                                 )
                                 .await;
                         }
@@ -2533,11 +3262,15 @@ mod imp {
             let memo = self.memo.clone();
             let recall = self.recall.clone();
             let body_for_compress = bytes.clone();
+            let route_hint = RouteHint {
+                tool_stub_breaker: Some(self.tool_stub_breaker.clone()),
+                ..RouteHint::default()
+            };
             // Gemini/Vertex carry the model in the URL, not the body; capture it so the
             // capability gate can see it (the body-only lookup returns nothing for them).
             let model_override = model_from_path(parts.uri.path()).map(str::to_string);
             let compressed = tokio::task::spawn_blocking(move || {
-                compress_blocking(
+                compress_blocking_with_route(
                     &config,
                     &body_for_compress,
                     provider,
@@ -2545,24 +3278,25 @@ mod imp {
                     &memo,
                     recall.as_deref(),
                     cc_session_id,
+                    &route_hint,
                 )
             })
             .await
             .ok()
             .flatten();
 
-            // Capture the (uncompressed) body for the fallback before the match may move
-            // `bytes`. The Anthropic call still goes out compressed; only a rare fallback replay
-            // re-translates this original body to the provider.
+            // Capture the (uncompressed, un-stubbed) body for the fallback before the match may
+            // move `bytes`. The Anthropic call still goes out compressed; only a rare fallback
+            // replay re-translates this raw original body to the provider.
             let fallback_body = fallback_arm.as_ref().map(|_| bytes.to_vec());
             let new_body = match compressed {
                 Some((json, mut pending)) => {
                     // We changed the body — remember the original so we can replay it verbatim
-                    // if the upstream rejects our compressed version (4xx/5xx). Compression must
-                    // never break the user's call. Passthrough rows (after == before: the
-                    // original was forwarded) get no replay copy — replaying an identical body
-                    // can't fix anything.
-                    if pending.input_after < pending.input_before
+                    // if the upstream rejects our compressed version (400/422). Compression must
+                    // never break the user's call. Passthrough rows (after == before and no
+                    // tool_stub) get no replay copy — replaying an identical body can't fix
+                    // anything.
+                    if (pending.input_after < pending.input_before || pending.tool_stub_ran)
                         && let Some(host) = host.as_deref()
                     {
                         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
@@ -2662,6 +3396,8 @@ mod imp {
             req: Request<Body>,
             sub: crate::reroute::SubProvider,
             explicit_model: Option<String>,
+            request_route: Option<crate::reroute::route::RequestRoute>,
+            fallback_arm: Option<(Vec<String>, Option<String>)>,
         ) -> RequestOrResponse {
             let (mut parts, body) = req.into_parts();
             let session_id = parts
@@ -2710,6 +3446,62 @@ mod imp {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+
+            // Pre-resolve the downstream target backend & model so `compress_with_session`
+            // receives the accurate `EffectiveBackend`, pricing ratios, and circuit-breaker state.
+            let request_hop = self.request_backend.take();
+            let window_provider_hint = if request_hop.is_none() {
+                match crate::window_sub::lookup(session_id.as_deref()) {
+                    Some(crate::window_sub::Intent::Enabled { provider }) => Some(provider),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let backend_hint = request_hop.clone().or(window_provider_hint.clone());
+            let mut resolved_non_compact_model: Option<String> = explicit_model.clone();
+            if resolved_non_compact_model.is_none() {
+                let key = if sub == crate::reroute::SubProvider::CliProxy {
+                    "on"
+                } else {
+                    sub.as_str()
+                };
+                let mut tiers = llmtrim_core::config::sub_tiers_for(key);
+                if let Some(ref hop) = request_hop {
+                    if let Some(backend) = crate::reroute::cliproxy::backend_by_alias(hop) {
+                        let catalog = crate::reroute::cliproxy::official_models();
+                        let mapped =
+                            crate::reroute::cliproxy::default_tier_map(Some(backend), &catalog);
+                        if !mapped.is_empty() {
+                            tiers = mapped;
+                        }
+                    } else if hop != "on" {
+                        let catalog = crate::reroute::cliproxy::official_models();
+                        if let Some(id) = crate::reroute::cliproxy::expand_pin(
+                            hop,
+                            &catalog.iter().map(|m| m.as_live()).collect::<Vec<_>>(),
+                        ) {
+                            resolved_non_compact_model = Some(id);
+                        }
+                    }
+                } else if let Some(ref provider) = window_provider_hint
+                    && let Some(backend) = crate::reroute::cliproxy::backend_by_alias(provider)
+                {
+                    let catalog = crate::reroute::cliproxy::official_models();
+                    let mapped =
+                        crate::reroute::cliproxy::default_tier_map(Some(backend), &catalog);
+                    if !mapped.is_empty() {
+                        tiers = mapped;
+                    }
+                }
+                if resolved_non_compact_model.is_none() {
+                    let mapped = crate::reroute::resolve_model(sub, &client_model, &tiers);
+                    if mapped != client_model {
+                        resolved_non_compact_model = Some(mapped);
+                    }
+                }
+            }
+
             // See the non-sub path: the compact redirect only rents once the cache is cold, so a
             // proven-warm session keeps the original model and skips the candidate plan.
             let compact_cache_warm = session_id
@@ -2744,8 +3536,15 @@ mod imp {
                 let recall = self.recall.clone();
                 let raw = bytes.clone();
                 let sid = session_id.clone();
+                let route_hint = RouteHint {
+                    sub: Some(sub),
+                    backend_hint: backend_hint.clone(),
+                    target_model: resolved_non_compact_model.clone(),
+                    request_route: request_route.clone(),
+                    tool_stub_breaker: Some(self.tool_stub_breaker.clone()),
+                };
                 compressed = tokio::task::spawn_blocking(move || {
-                    compress_blocking(
+                    compress_blocking_with_route(
                         &config,
                         &raw,
                         ProviderKind::Anthropic,
@@ -2753,6 +3552,7 @@ mod imp {
                         &memo,
                         recall.as_deref(),
                         sid,
+                        &route_hint,
                     )
                 })
                 .await
@@ -2765,8 +3565,15 @@ mod imp {
                     let raw = bytes.clone();
                     let sid = session_id.clone();
                     let model = candidate.logical_model.clone();
+                    let route_hint = RouteHint {
+                        sub: Some(sub),
+                        backend_hint: backend_hint.clone(),
+                        target_model: Some(candidate.upstream_model.clone()),
+                        request_route: request_route.clone(),
+                        tool_stub_breaker: Some(self.tool_stub_breaker.clone()),
+                    };
                     let next = tokio::task::spawn_blocking(move || {
-                        compress_blocking(
+                        compress_blocking_with_route(
                             &config,
                             &raw,
                             ProviderKind::Anthropic,
@@ -2774,6 +3581,7 @@ mod imp {
                             &memo,
                             None,
                             sid,
+                            &route_hint,
                         )
                     })
                     .await
@@ -2809,75 +3617,95 @@ mod imp {
             // The breakdown carries `cc_session_id` — the key the status line scopes trim to — so
             // it has to ride along on the reroute pending too, or a `sub` session records no
             // session row and the status line renders an idle `✂ –` for every turn.
-            let breakdown = compressed
-                .as_ref()
-                .and_then(|(_, pending)| pending.breakdown.clone());
-            let (mut translate_value, input_before, input_after, tokenizer, exact) =
-                match &compressed {
-                    Some((json, pending)) => (
-                        serde_json::from_str::<serde_json::Value>(json)
-                            .unwrap_or_else(|_| anthropic.clone()),
-                        pending.input_before,
-                        pending.input_after,
-                        pending.tokenizer.clone(),
-                        pending.exact,
+            let (
+                mut translate_value,
+                input_before,
+                input_after,
+                tokenizer,
+                exact,
+                breakdown,
+                effective_backend,
+                toolset_hash,
+                tool_stub_ran,
+                deferred_memo,
+                stage_savings,
+                incoming_req_hash,
+            ) = match compressed {
+                Some((json, pending)) => (
+                    serde_json::from_str::<serde_json::Value>(&json)
+                        .unwrap_or_else(|_| anthropic.clone()),
+                    pending.input_before,
+                    pending.input_after,
+                    pending.tokenizer,
+                    pending.exact,
+                    pending.breakdown,
+                    pending.effective_backend,
+                    pending.toolset_hash,
+                    pending.tool_stub_ran,
+                    pending.deferred_memo,
+                    pending.stage_savings,
+                    pending.incoming_req_hash,
+                ),
+                None => (
+                    anthropic.clone(),
+                    0,
+                    0,
+                    String::new(),
+                    false,
+                    None,
+                    resolve_effective_backend(
+                        ProviderKind::Anthropic,
+                        Some(sub),
+                        backend_hint.as_deref(),
+                        resolved_non_compact_model.as_deref(),
+                        request_route.as_ref(),
                     ),
-                    None => (anthropic.clone(), 0, 0, String::new(), false),
-                };
+                    full_toolset_hash(anthropic.get("tools")),
+                    false,
+                    None,
+                    StageSavings::default(),
+                    Some(hash_incoming_request(&bytes)),
+                ),
+            };
             apply_sub_effort(&mut translate_value, self.sub_effort.as_deref());
 
-            if let Some(model) = explicit_model.as_deref() {
-                translate_value["model"] = serde_json::Value::String(model.to_string());
+            let final_model_override: Option<String> = if let Some(model) = explicit_model.as_deref()
+            {
+                Some(model.to_string())
             } else if let Some(logical) = compact_current.as_ref().map(|c| c.logical_model.as_str())
             {
-                translate_value["model"] = serde_json::Value::String(logical.to_string());
+                Some(logical.to_string())
             } else {
-                // Legacy `sub = codex|kimi|grok` and `sub = on` both honor [sub.<active>.tiers]
-                // (opus/sonnet/haiku/fable → CLIProxyAPI model). No global single-model pin.
-                let key = if sub == crate::reroute::SubProvider::CliProxy {
-                    "on"
-                } else {
-                    sub.as_str()
-                };
-                let mut tiers = llmtrim_core::config::sub_tiers_for(key);
-                if let Some(hop) = self.request_backend.take() {
-                    if let Some(backend) = crate::reroute::cliproxy::backend_by_alias(&hop) {
-                        let catalog = crate::reroute::cliproxy::official_models();
-                        let mapped =
-                            crate::reroute::cliproxy::default_tier_map(Some(backend), &catalog);
-                        if !mapped.is_empty() {
-                            tiers = mapped;
-                        }
-                    } else if hop != "on" {
-                        let catalog = crate::reroute::cliproxy::official_models();
-                        if let Some(id) = crate::reroute::cliproxy::expand_pin(
-                            &hop,
-                            &catalog.iter().map(|m| m.as_live()).collect::<Vec<_>>(),
-                        ) {
-                            translate_value["model"] = serde_json::Value::String(id);
-                        }
-                    }
-                } else if let Some(win) = crate::window_sub::lookup(session_id.as_deref())
-                    && let crate::window_sub::Intent::Enabled { provider } = win
-                    && let Some(backend) = crate::reroute::cliproxy::backend_by_alias(&provider)
-                {
-                    let catalog = crate::reroute::cliproxy::official_models();
-                    let mapped =
-                        crate::reroute::cliproxy::default_tier_map(Some(backend), &catalog);
-                    if !mapped.is_empty() {
-                        tiers = mapped;
-                    }
-                }
-                let mapped = crate::reroute::resolve_model(sub, &client_model, &tiers);
-                if mapped != client_model {
-                    translate_value["model"] = serde_json::Value::String(mapped);
-                }
+                resolved_non_compact_model
+            };
+            if let Some(ref model) = final_model_override {
+                translate_value["model"] = serde_json::Value::String(model.clone());
             }
             let rewrite = match crate::reroute::cliproxy::rewrite(&translate_value) {
                 Ok(r) => r,
                 Err(e) => {
                     return anthropic_error(502, &format!("llmtrim: {e}")).into();
                 }
+            };
+
+            // Build an un-stubbed replay request from the raw Anthropic body whenever compression
+            // or `tool_stub` altered the payload so HTTP 400/422 can open the circuit breaker and
+            // replay verbatim.
+            let unstubbed_original = if input_after < input_before || tool_stub_ran {
+                let mut raw_replay_val = anthropic.clone();
+                apply_sub_effort(&mut raw_replay_val, self.sub_effort.as_deref());
+                if let Some(ref model) = final_model_override {
+                    raw_replay_val["model"] = serde_json::Value::String(model.clone());
+                }
+                crate::reroute::cliproxy::rewrite(&raw_replay_val)
+                    .ok()
+                    .map(|raw_rw| OriginalRequest {
+                        url: raw_rw.url(),
+                        headers: raw_rw.headers,
+                        body: raw_rw.body,
+                    })
+            } else {
+                None
             };
 
             // Apply Codex continuation (previous_response_id + delta input) if possible.
@@ -2887,6 +3715,13 @@ mod imp {
             let sent_body = rewrite.body.clone();
             let logical_body: Option<Value> = None;
             capture_reroute(&sent_body, session_id.as_deref(), "cliproxy");
+
+            // Mid-request `/sub` failover ALWAYS translates from the raw un-stubbed `bytes`.
+            let fallback = fallback_arm.map(|(providers, fb_sid)| FallbackInfo {
+                providers,
+                anthropic_body: bytes.to_vec(),
+                session_id: fb_sid,
+            });
 
             // Record intent: provider stays Anthropic (we emit Anthropic SSE, which `Finalize`
             // measures); model is the resolved upstream model; `reroute` marks the response path.
@@ -2901,7 +3736,7 @@ mod imp {
                 input_after,
                 compress_micros: started.elapsed().as_micros() as i64,
                 plan: String::new(),
-                original: None,
+                original: unstubbed_original,
                 output_shaped: false,
                 frozen_input_tokens: None,
                 breakdown,
@@ -2919,7 +3754,7 @@ mod imp {
                     anthropic_snapshot: Some(translate_value.clone()),
                     passthrough: true,
                 }),
-                fallback: None,
+                fallback,
                 compact: compact_current.map(|_| CompactAttempt {
                     candidates: compact_candidates,
                     url: rewrite.url(),
@@ -2930,6 +3765,12 @@ mod imp {
                     sub: Some(sub),
                     session_id: session_id.clone(),
                 }),
+                effective_backend,
+                toolset_hash,
+                tool_stub_ran,
+                deferred_memo,
+                stage_savings,
+                incoming_req_hash,
             });
 
             // Retarget the request onto CLIProxyAPI (HTTP localhost).
@@ -2970,7 +3811,7 @@ mod imp {
         async fn reroute_response(
             &mut self,
             res: Response<Body>,
-            pending: Pending,
+            mut pending: Pending,
             info: RerouteInfo,
         ) -> Response<Body> {
             use crate::reroute::sse::{AnthropicSseEncoder, ReduceEvent};
@@ -2997,6 +3838,29 @@ mod imp {
                         &self.ledger,
                         &self.breakdown_ledger,
                     );
+                }
+
+                // Backend-scoped HTTP 400/422 circuit breaker for `tool_stub`: trip for this
+                // `(effective_backend, toolset_hash)` and resend the un-stubbed original body.
+                if should_replay(cur_status)
+                    && pending.tool_stub_ran
+                    && pending.toolset_hash != 0
+                {
+                    if let Ok(mut breaker) = self.tool_stub_breaker.lock() {
+                        breaker.open(pending.effective_backend, pending.toolset_hash);
+                    }
+                    if let Some(original) = pending.original.clone()
+                        && let Some((s, _ct, raw)) = fetch_original_with(&self.http, &original).await
+                        && (200..300).contains(&s)
+                    {
+                        pending.input_after = pending.input_before;
+                        pending.output_shaped = false;
+                        pending.tool_stub_ran = false;
+                        pending.stage_savings = StageSavings::default();
+                        pending.deferred_memo = None;
+                        pending.release_retry_buffers();
+                        return self.finish_buffered_reroute(pending, &info, raw);
+                    }
                 }
 
                 if pending.compact.is_some()
@@ -3300,9 +4164,19 @@ mod imp {
             }
 
             // Backend accepted this turn (content committed, no pre-output fatal): refresh the
-            // last-known-good snapshot and clear any prior must_compact latch.
-            if committed && let Some(snap) = info.anthropic_snapshot.as_ref() {
-                crate::reroute::context_limit::record_accepted(info.session_id.as_deref(), snap);
+            // last-known-good snapshot, commit deferred memo, and drop raw retry buffers now that
+            // pre-commit SSE error peeking is complete.
+            if committed {
+                if let Some(snap) = info.anthropic_snapshot.as_ref() {
+                    crate::reroute::context_limit::record_accepted(
+                        info.session_id.as_deref(),
+                        snap,
+                    );
+                }
+                if let Some(m) = pending.deferred_memo.take() {
+                    m.commit(&self.memo);
+                }
+                pending.release_retry_buffers();
             }
 
             let acc = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -3311,7 +4185,9 @@ mod imp {
                 Some(pending),
                 self.ledger.clone(),
                 self.breakdown_ledger.clone(),
-            );
+            )
+            .with_http_success(committed)
+            .with_retry_dedup(self.retry_dedup.clone());
 
             enum Phase {
                 Prelude,
@@ -3659,7 +4535,7 @@ mod imp {
         /// retry path, not the streaming hot path) and record the row on `Finalize` drop.
         fn finish_buffered_reroute(
             &self,
-            pending: Pending,
+            mut pending: Pending,
             info: &RerouteInfo,
             raw: Vec<u8>,
         ) -> Response<Body> {
@@ -3709,8 +4585,17 @@ mod imp {
             }
             enc.finish_if_open(&mut out);
 
-            if committed && let Some(snap) = info.anthropic_snapshot.as_ref() {
-                crate::reroute::context_limit::record_accepted(info.session_id.as_deref(), snap);
+            if committed {
+                if let Some(snap) = info.anthropic_snapshot.as_ref() {
+                    crate::reroute::context_limit::record_accepted(
+                        info.session_id.as_deref(),
+                        snap,
+                    );
+                }
+                if let Some(m) = pending.deferred_memo.take() {
+                    m.commit(&self.memo);
+                }
+                pending.release_retry_buffers();
             }
 
             let acc = Arc::new(Mutex::new(out.clone().into_bytes()));
@@ -3719,7 +4604,9 @@ mod imp {
                 Some(pending),
                 self.ledger.clone(),
                 self.breakdown_ledger.clone(),
-            );
+            )
+            .with_http_success(committed)
+            .with_retry_dedup(self.retry_dedup.clone());
             sse_response(out)
         }
 
@@ -3813,6 +4700,13 @@ mod imp {
                     .await
                 {
                     Some((status, raw, _)) if (200..300).contains(&status) => {
+                        // Failover translated from the raw un-stubbed Anthropic body: zero out
+                        // compressed stage savings & deferred memo, then release retry buffers.
+                        pending.input_after = pending.input_before;
+                        pending.output_shaped = false;
+                        pending.stage_savings = StageSavings::default();
+                        pending.deferred_memo = None;
+                        pending.release_retry_buffers();
                         pending.model = Some(rewrite.model.clone());
                         pending.reroute = Some(RerouteInfo {
                             provider: crate::reroute::SubProvider::CliProxy,
@@ -3834,7 +4728,9 @@ mod imp {
                             Some(pending),
                             self.ledger.clone(),
                             self.breakdown_ledger.clone(),
-                        );
+                        )
+                        .with_http_success(true)
+                        .with_retry_dedup(self.retry_dedup.clone());
                         return buffered_response(
                             status,
                             Some("text/event-stream".to_string()),
@@ -3982,13 +4878,18 @@ mod imp {
             }
             pending.input_after = pending.input_before;
             pending.output_shaped = false;
+            pending.stage_savings = StageSavings::default();
+            pending.deferred_memo = None;
+            pending.release_retry_buffers();
             note_session_accepted(&pending);
             let _finalize = Finalize::new(
                 Arc::new(Mutex::new(body.clone())),
                 Some(pending),
                 self.ledger.clone(),
                 self.breakdown_ledger.clone(),
-            );
+            )
+            .with_http_success(true)
+            .with_retry_dedup(self.retry_dedup.clone());
             Ok(buffered_response(status, content_type, body))
         }
 
@@ -4176,15 +5077,22 @@ mod imp {
                     pending.model = Some(candidate.upstream_model.clone());
                     pending.compact = None;
                     let body = client_model_json(&fetched.2, &state.client_model);
-                    if (200..300).contains(&fetched.0) {
+                    let is_2xx = (200..300).contains(&fetched.0);
+                    if is_2xx {
                         note_session_accepted(&pending);
+                        if let Some(m) = pending.deferred_memo.take() {
+                            m.commit(&self.memo);
+                        }
+                        pending.release_retry_buffers();
                     }
                     let _finalize = Finalize::new(
                         Arc::new(Mutex::new(body.clone())),
                         Some(pending),
                         self.ledger.clone(),
                         self.breakdown_ledger.clone(),
-                    );
+                    )
+                    .with_http_success(is_2xx)
+                    .with_retry_dedup(self.retry_dedup.clone());
                     return Some(buffered_response(fetched.0, fetched.1, body));
                 }
             }
@@ -4216,7 +5124,7 @@ mod imp {
         /// Body of `handle_response`, factored out so tests can call it directly without
         /// a `hudsucker::HttpContext`.
         async fn handle_response_inner(&mut self, res: Response<Body>) -> Response<Body> {
-            let Some(pending) = self.pending.take() else {
+            let Some(mut pending) = self.pending.take() else {
                 return res;
             };
             // Compact direct-Anthropic turns are held until the first candidate is known to have
@@ -4242,13 +5150,22 @@ mod imp {
                 {
                     return retried;
                 }
+                let is_2xx = (200..300).contains(&status) && !is_sub_fallback_body(&body);
+                if is_2xx {
+                    if let Some(m) = pending.deferred_memo.take() {
+                        m.commit(&self.memo);
+                    }
+                    pending.release_retry_buffers();
+                }
                 let body = client_model_json(&body, &state.client_model);
                 let _finalize = Finalize::new(
                     Arc::new(Mutex::new(body.clone())),
                     Some(pending),
                     self.ledger.clone(),
                     self.breakdown_ledger.clone(),
-                );
+                )
+                .with_http_success(is_2xx)
+                .with_retry_dedup(self.retry_dedup.clone());
                 return buffered_response(status, content_type, body);
             }
             // Subscription reroute: first-party translators need an SSE reducer. CLIProxyAPI
@@ -4271,7 +5188,6 @@ mod imp {
                     .await
                     .map(|c| c.to_bytes().to_vec())
                     .unwrap_or_default();
-                let mut pending = pending;
                 if reroute_should_retry(status) {
                     let hint = reroute_retry_after_from_headers(&parts.headers, &bytes);
                     match self.retry_anthropic_once(pending, hint).await {
@@ -4283,9 +5199,11 @@ mod imp {
             }
             // An upstream can also report a failed turn inside an HTTP 200 body. In fallback mode
             // we peek the *head* of the stream — up to the first error frame or the first frame
-            // that commits content to the client — and then forward the rest untouched. Buffering
-            // the whole response here would cost every fallback-mode user their streaming.
+            // that commits content to the client — and then forward the rest untouched. Raw retry
+            // and failover buffers stay alive throughout the peek and are released only AFTER
+            // `sse_committed_content` (or non-streaming JSON verification).
             let mut res = res;
+            let mut fallback_probed = false;
             if let Some(fb) = pending.fallback.clone()
                 && (200..300).contains(&res.status().as_u16())
             {
@@ -4298,7 +5216,20 @@ mod imp {
                 if content_type.contains("event-stream") {
                     let (parts, body) = res.into_parts();
                     match probe_sse_head(body).await {
-                        Ok(body) => res = Response::from_parts(parts, body),
+                        Ok((body, committed)) => {
+                            fallback_probed = true;
+                            if committed {
+                                if let Some(m) = pending.deferred_memo.take() {
+                                    m.commit(&self.memo);
+                                }
+                                pending.release_retry_buffers();
+                            } else {
+                                // Quiet EOF before any content frame: do not commit memo.
+                                pending.deferred_memo = None;
+                                pending.release_retry_buffers();
+                            }
+                            res = Response::from_parts(parts, body);
+                        }
                         Err(()) => return self.fallback_to_chain(pending, fb).await,
                     }
                 } else if content_type.contains("json") {
@@ -4312,43 +5243,75 @@ mod imp {
                     if is_sub_fallback_body(&bytes) {
                         return self.fallback_to_chain(pending, fb).await;
                     }
+                    fallback_probed = true;
+                    if let Some(m) = pending.deferred_memo.take() {
+                        m.commit(&self.memo);
+                    }
+                    pending.release_retry_buffers();
                     res = Response::from_parts(parts, Body::from(Full::new(Bytes::from(bytes))));
                 }
             }
             // Safety net: if the upstream rejected our compressed request with a *validation*
             // error (400 Bad Request / 422 Unprocessable) — the failure class our body edits can
-            // cause — replay the original verbatim and hand the client THAT. We deliberately do
-            // NOT replay 429/5xx (rate-limit, overload, server faults): those are unrelated to
-            // our mutation, and re-sending would double provider load during an incident and
-            // strip the client's `retry-after`. Only when we actually changed the body.
+            // cause — trip the backend-scoped `tool_stub` circuit breaker (when `tool_stub` ran)
+            // and replay the original verbatim. We deliberately do NOT replay 429/5xx: those are
+            // unrelated to our mutation.
             let status = res.status();
-            if should_replay(status.as_u16())
-                && let Some(original) = pending.original.clone()
-                && let Some(replayed) = replay_original_with(&self.http, &original).await
-            {
-                eprintln!(
-                    "llmtrim: upstream {} on compressed request — replayed original (no compression this call)",
-                    status.as_u16()
-                );
-                // Record the fall-back honestly: the original was sent, so zero savings —
-                // and the original carried no shaping instruction either.
-                let mut rec = record_from(pending, ResponseUsage::default());
-                rec.input_after = rec.input_before;
-                rec.output_shaped = Some(false);
-                let _ = self.ledger.send(rec);
-                return replayed;
+            if should_replay(status.as_u16()) {
+                if pending.tool_stub_ran
+                    && pending.toolset_hash != 0
+                    && let Ok(mut breaker) = self.tool_stub_breaker.lock()
+                {
+                    breaker.open(pending.effective_backend, pending.toolset_hash);
+                }
+                if let Some(original) = pending.original.clone()
+                    && let Some(replayed) = replay_original_with(&self.http, &original).await
+                {
+                    eprintln!(
+                        "llmtrim: upstream {} on compressed request — replayed original (no compression this call)",
+                        status.as_u16()
+                    );
+                    // Record the fall-back honestly: the original was sent, so zero savings —
+                    // and the original carried no shaping instruction either.
+                    let mut rec = record_from(pending, ResponseUsage::default());
+                    rec.input_after = rec.input_before;
+                    rec.output_shaped = Some(false);
+                    let _ = self.ledger.send(LedgerWrite::record_only(rec));
+                    return replayed;
+                }
             }
-            // Anthropic accepted the turn (we are not failing over): clear any context-limit
-            // latch so a later always-sub flip does not block against a stale LKG.
-            if (200..300).contains(&status.as_u16()) {
-                note_session_accepted(&pending);
-            }
+            let is_2xx = (200..300).contains(&status.as_u16());
             let is_sse = res
                 .headers()
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(|c| c.contains("event-stream"))
                 .unwrap_or(false);
+
+            // Anthropic accepted the turn (we are not failing over): clear any context-limit
+            // latch so a later always-sub flip does not block against a stale LKG.
+            if is_2xx {
+                note_session_accepted(&pending);
+            }
+
+            // Buffer-hygiene & deferred-memo commit contract:
+            // - Non-streaming `200 OK`: commit deferred memo and release raw retry/failover
+            //   buffers immediately.
+            // - Streaming `200 OK` not already probed by `probe_sse_head`: do NOT drop retry
+            //   buffers on raw HTTP 200 headers; move them into `PreCommitState` so they stay
+            //   alive during pre-commit SSE peeking and are released immediately upon
+            //   `sse_committed_content` (first committed content frame).
+            let mut pre_commit = if is_2xx && !is_sse {
+                if let Some(m) = pending.deferred_memo.take() {
+                    m.commit(&self.memo);
+                }
+                pending.release_retry_buffers();
+                None
+            } else if is_2xx && is_sse && !fallback_probed {
+                Some(pending.take_pre_commit_state(Arc::clone(&self.memo)))
+            } else {
+                None
+            };
 
             // Output-transform path (reserved): if a plan carried a reversible output
             // transform, we'd expand it here before the client sees it. None ship today, so
@@ -4372,12 +5335,17 @@ mod imp {
                 Some(pending),
                 self.ledger.clone(),
                 self.breakdown_ledger.clone(),
-            );
+            )
+            .with_http_success(is_2xx)
+            .with_retry_dedup(self.retry_dedup.clone());
             use hudsucker::futures::StreamExt;
             let stream = BodyStream::new(body).filter_map(move |frame| {
                 let out = match frame {
                     Ok(frame) => match frame.into_data() {
                         Ok(bytes) => {
+                            if let Some(ref mut pc) = pre_commit {
+                                pc.observe_chunk(&bytes);
+                            }
                             if let Ok(mut buf) = acc.lock() {
                                 buf.extend_from_slice(&bytes);
                             }
@@ -4418,21 +5386,30 @@ mod imp {
     }
 
     fn has_recall_command_tool(value: &Value) -> bool {
-        value
-            .get("tools")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|tool| {
-                tool.get("name")
-                    .or_else(|| tool.pointer("/function/name"))
-                    .and_then(Value::as_str)
-            })
-            .any(is_recall_command_tool_name)
+        let Some(arr) = value.get("tools").and_then(Value::as_array) else {
+            return false;
+        };
+        arr.iter().any(|tool| {
+            if let Some(decls) = tool
+                .get("functionDeclarations")
+                .and_then(Value::as_array)
+            {
+                return decls.iter().any(|d| {
+                    d.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_recall_command_tool_name)
+                });
+            }
+            tool.get("name")
+                .or_else(|| tool.pointer("/function/name"))
+                .and_then(Value::as_str)
+                .is_some_and(is_recall_command_tool_name)
+        })
     }
 
     /// A successful recall is already the recovery path. Its Bash result must pass through rather
     /// than being admitted and windowed again, which would turn recovery into a marker loop.
+    #[cfg(test)]
     fn is_recall_tool_result(value: &Value, content_pointer: &str) -> bool {
         let Some(block_pointer) = content_pointer.strip_suffix("/content") else {
             return false;
@@ -4475,42 +5452,85 @@ mod imp {
             })
     }
 
-    /// Rolls back every stored recall entry unless its exact marker reaches the intended JSON
-    /// pointer in the final body. This covers parse/compression failures and every token/body gate.
-    struct AdmissionGuard<'a> {
+    /// Lightweight [`SessionLookup`] bridge between `llmtrim-core` and the daemon's in-memory
+    /// [`crate::recall::RecallStore`] + pre-pipeline [`PrefixInspection`].
+    struct ServeSessionLookup<'a> {
+        route: RouteContext,
         recall: Option<&'a crate::recall::RecallStore>,
-        entries: Vec<(String, String)>,
+        prior_provenance: BTreeMap<(usize, u32), BlockProvenance>,
+        admitted_handles: Vec<String>,
     }
 
-    impl AdmissionGuard<'_> {
-        fn commit(&mut self, body: &str) {
-            let Ok(value) = serde_json::from_str::<Value>(body) else {
-                return;
-            };
-            let mut committed = Vec::new();
-            for (pointer, handle) in self.entries.drain(..) {
-                let present = value.pointer(&pointer).and_then(Value::as_str).is_some_and(|text| {
-                    text.lines().any(|line| line == format!(
-                        "[llmtrim: full output: llmtrim recall {handle}; if unavailable, re-run the tool]"
-                    ))
-                });
-                if !present {
-                    if let Some(recall) = self.recall {
-                        recall.rollback(&handle);
-                    }
-                } else {
-                    committed.push((pointer, handle));
-                }
+    impl<'a> ServeSessionLookup<'a> {
+        fn new(
+            route: RouteContext,
+            recall: Option<&'a crate::recall::RecallStore>,
+            prior_provenance: BTreeMap<(usize, u32), BlockProvenance>,
+        ) -> Self {
+            Self {
+                route,
+                recall,
+                prior_provenance,
+                admitted_handles: Vec::new(),
             }
-            // Kept entries are committed: suppress Drop cleanup.
-            drop(committed);
         }
     }
 
-    impl Drop for AdmissionGuard<'_> {
+    impl SessionLookup for ServeSessionLookup<'_> {
+        fn route_context(&self) -> &RouteContext {
+            &self.route
+        }
+
+        fn prior_block_provenance(&self, msg_index: usize, block_idx: u32) -> Option<BlockProvenance> {
+            self.prior_provenance.get(&(msg_index, block_idx)).copied()
+        }
+
+        fn store_recoverable(&mut self, meta: RecoverableMeta, raw: Arc<str>) -> Option<String> {
+            let recall = self.recall?;
+            match recall.admit_with_meta(
+                &meta.session_id,
+                raw.as_bytes().to_vec(),
+                meta.target_hint,
+            ) {
+                Ok(crate::recall::Admission::Stored(handle)) => {
+                    self.admitted_handles.push(handle.clone());
+                    Some(handle)
+                }
+                Ok(crate::recall::Admission::Seen) | Err(_) => None,
+            }
+        }
+
+        fn touch_pinned_handles(&mut self, handle_ids: &[String]) {
+            if let Some(recall) = self.recall {
+                recall.touch_pinned(handle_ids);
+            }
+        }
+    }
+
+    /// Rolls back every recall handle admitted during compression unless that handle actually
+    /// reaches the final forwarded body. Covers parse/compression errors, token/quality gates,
+    /// and net-win passthrough reverts.
+    struct SessionAdmissionGuard<'a> {
+        recall: Option<&'a crate::recall::RecallStore>,
+        handles: Vec<String>,
+    }
+
+    impl SessionAdmissionGuard<'_> {
+        fn commit(&mut self, body: &str) {
+            for handle in self.handles.drain(..) {
+                if !body.contains(&handle)
+                    && let Some(recall) = self.recall
+                {
+                    recall.rollback(&handle);
+                }
+            }
+        }
+    }
+
+    impl Drop for SessionAdmissionGuard<'_> {
         fn drop(&mut self) {
             if let Some(recall) = self.recall {
-                for (_, handle) in &self.entries {
+                for handle in &self.handles {
                     recall.rollback(handle);
                 }
             }
@@ -4526,66 +5546,127 @@ mod imp {
         recall: Option<&crate::recall::RecallStore>,
         cc_session_id: Option<String>,
     ) -> Option<(String, Pending)> {
+        compress_blocking_with_route(
+            config,
+            body,
+            provider,
+            model_override,
+            memo,
+            recall,
+            cc_session_id,
+            &RouteHint::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compress_blocking_with_route(
+        config: &DenseConfig,
+        body: &[u8],
+        provider: ProviderKind,
+        model_override: Option<&str>,
+        memo: &Memo,
+        recall: Option<&crate::recall::RecallStore>,
+        cc_session_id: Option<String>,
+        route_hint: &RouteHint,
+    ) -> Option<(String, Pending)> {
         let text = std::str::from_utf8(body).ok()?;
         if !text.trim_start().starts_with('{') {
             return None;
         }
+        let incoming_req_hash = hash_incoming_request(body);
+        let value: Value = serde_json::from_str(text).ok()?;
         // Pick the adapter from the body shape, falling back to the host-derived kind. A host
         // that serves more than one wire shape (Anthropic- and OpenAI-compatible paths on the
         // same domain) is then adapted by what the body actually is, not the host guess.
-        let kind = serde_json::from_str::<serde_json::Value>(text)
-            .ok()
-            .and_then(|v| llmtrim_core::provider::detect(&v))
-            .unwrap_or(provider);
+        let kind = llmtrim_core::provider::detect(&value).unwrap_or(provider);
         let started = std::time::Instant::now();
-        let value: Value = serde_json::from_str(text).ok()?;
-        // Recovery is client-agnostic, but it requires an actual local command tool. Prefer the
-        // client's session identity for rerun scoping; unidentified agents share a conservative
-        // daemon-local bucket, where a false repeat only passes a result through in full.
+
+        // Recovery is client-agnostic, but it requires an actual local command or MCP recall tool.
+        // Prefer the client's session identity for rerun scoping; unidentified agents share a
+        // conservative daemon-local bucket, where a false repeat only passes a result through in
+        // full.
         let identity = llmtrim_core::attribution::extract_identity(&value, kind);
         let recovery_scope = cc_session_id
             .clone()
             .or(identity.session_id)
             .unwrap_or_else(|| "local-anthropic-agent".to_string());
-        let mut recovery_hints = std::collections::BTreeMap::new();
-        let mut admissions = AdmissionGuard {
-            recall,
-            entries: Vec::new(),
-        };
-        if RuntimeConfig::get().first_arrival_recall
-            && kind == ProviderKind::Anthropic
-            && let Some(recall) = recall
-            && has_recall_command_tool(&value)
-        {
+
+        // Compute the structural route label once so `memo_salt` (used by pre-pipeline
+        // `inspect_prefix`, post-pipeline `replay`, and deferred `record_with_provenance`) and
+        // effective `ccr_allow_cli_recall` stay 100% consistent under `auto`.
+        let (route_label, effective_allow_cli_recall) = if config.auto {
             let req = llmtrim_core::ir::Request::from_value(kind, value.clone());
             let adapter = llmtrim_core::provider::for_kind(kind);
-            for pointer in
-                llmtrim_core::cache_zone::first_arrival_tool_result_pointers(&req, adapter.as_ref())
-            {
-                if !is_recall_tool_result(&value, &pointer)
-                    && let Some(raw) = req.get_str(&pointer)
-                    && let Ok(crate::recall::Admission::Stored(handle)) =
-                        recall.admit(&recovery_scope, raw.as_bytes().to_vec())
-                {
-                    recovery_hints.insert(pointer.clone(), handle.clone());
-                    admissions.entries.push((pointer, handle));
-                }
+            let preset = llmtrim_core::route(&req, adapter.as_ref());
+            let allow_cli = DenseConfig::preset(preset)
+                .map(|p| p.ccr_allow_cli_recall)
+                .unwrap_or(config.ccr_allow_cli_recall);
+            (preset, allow_cli)
+        } else {
+            ("explicit", config.ccr_allow_cli_recall)
+        };
+        let allow_cli_recall =
+            effective_allow_cli_recall || RuntimeConfig::get().first_arrival_recall;
+
+        let (route_ctx, toolset_hash) = resolve_route_context(
+            &value,
+            kind,
+            recovery_scope,
+            allow_cli_recall,
+            model_override,
+            route_hint,
+        );
+        let effective_backend = route_ctx.backend;
+
+        // Register raw tool schemas with the daemon recall store so `DESCRIBE` IPC can serve
+        // deferred tool schemas by `<toolset_hash>:<name>` or bare `<name>`.
+        if let Some(recall) = recall
+            && value.get("tools").is_some()
+        {
+            let schemas = extract_tool_schemas_for_store(&value, toolset_hash);
+            if !schemas.is_empty() {
+                recall.register_tool_schemas(schemas);
             }
         }
-        let mut result = llmtrim_core::compress_with_config_model_recovery_passthrough(
+
+        // Pre-pipeline `memo::inspect_prefix`: compute `live_tail_start`, prior per-block
+        // provenance, and emitted recall handles in one pass, then touch active pins in
+        // O(handles) without scanning frozen text.
+        let salt = memo_salt(kind, config, route_label);
+        let inspection = if config.memo {
+            llmtrim_core::memo::inspect_prefix(memo, &salt, &value)
+        } else {
+            PrefixInspection::default()
+        };
+        let mut session_lookup =
+            ServeSessionLookup::new(route_ctx, recall, inspection.provenance.clone());
+        if !inspection.emitted_handles.is_empty() {
+            session_lookup.touch_pinned_handles(&inspection.emitted_handles);
+        }
+
+        let live_tail_start = (inspection.live_tail_start > 0).then_some(inspection.live_tail_start);
+        let stateful = llmtrim_core::compress_with_session(
             text,
             Some(kind),
             config,
             model_override,
-            recovery_hints,
-            llmtrim_core::config::RuntimeConfig::get()
-                .toolout_passthrough
-                .clone(),
-        )
-        .ok()?;
+            live_tail_start,
+            inspection.provenance,
+            RuntimeConfig::get().toolout_passthrough.clone(),
+            &mut session_lookup,
+        );
+        let mut admissions = SessionAdmissionGuard {
+            recall,
+            handles: std::mem::take(&mut session_lookup.admitted_handles),
+        };
+        let stateful = stateful.ok()?;
+        let mut result = stateful.result;
+        let block_provenance = stateful.block_provenance;
+
         // Replay previously-forwarded prefix bytes before deciding whether this turn has a net
         // win. A turn with no fresh savings may still need replay to preserve the provider cache.
-        apply_turn_memo(config, memo, kind, text, &mut result);
+        apply_turn_memo_with_salt(config, memo, &salt, kind, &value, &mut result);
+
         // Never forward a request larger than we received. On tiny or non-chat bodies (e.g.
         // token-count / auxiliary calls) the input-side stages can't offset the output-control
         // instruction's fixed cost, so the compressed form is a net token *increase*. Forward
@@ -4594,8 +5675,8 @@ mod imp {
         // proxied chat traffic, not just the wins (else the % is a self-selected best case).
         //
         // Memo replay ran above because an older shaped prefix must stay byte-stable even when
-        // this turn has no fresh savings. Recording remains below this gate: passthrough requests
-        // never commit candidate bytes the provider did not actually cache.
+        // this turn has no fresh savings. Passthrough requests never commit candidate bytes the
+        // provider did not actually cache, and `admissions` drops here to roll back any handles.
         if result.input_tokens_after >= result.input_tokens_before {
             let pending = Pending {
                 provider: kind,
@@ -4620,14 +5701,27 @@ mod imp {
                 reroute: None,
                 fallback: None,
                 compact: None,
+                effective_backend,
+                toolset_hash,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: Some(incoming_req_hash),
             };
             return Some((text.to_string(), pending));
         }
-        // The selected body is a real win (fresh compression and/or stable-prefix replay). Only
-        // now commit it for the next turn; a body reverted above must never enter the memo.
-        record_turn_memo(config, memo, kind, text, &result);
+
+        // The selected body is a real win (fresh compression and/or stable-prefix replay).
+        // Build a deferred memo commit (applied only after upstream commits content / 2xx)
+        // instead of mutating `memo` before upstream responds.
+        let deferred_memo =
+            build_deferred_memo_commit(config, &salt, &value, &result, block_provenance);
+        let stage_savings = compute_stage_savings(&result.stages);
+        let tool_stub_ran = result
+            .stages
+            .iter()
+            .any(|s| s.applied && s.name == "tool_stub");
         let compress_micros = started.elapsed().as_micros() as i64;
-        let admitted = admissions.entries.clone();
         admissions.commit(&result.request_json);
         let pending = Pending {
             // The detected kind, not the host fallback — `handle_response` reads the response
@@ -4654,14 +5748,14 @@ mod imp {
             reroute: None,
             fallback: None,
             compact: None,
+            effective_backend,
+            toolset_hash,
+            tool_stub_ran,
+            deferred_memo,
+            stage_savings,
+            incoming_req_hash: Some(incoming_req_hash),
         };
-        capture_pair(
-            text,
-            &result.request_json,
-            &pending,
-            &result.stages,
-            &admitted,
-        );
+        capture_pair(text, &result.request_json, &pending, &result.stages, &[]);
         Some((result.request_json, pending))
     }
 
@@ -4820,17 +5914,29 @@ mod imp {
         }
     }
 
+    /// Deterministic memo context salt shared across pre-pipeline `inspect_prefix`, post-pipeline
+    /// `replay`, and deferred `record_with_provenance`. Folding in `(kind, route_label, config)`
+    /// prevents cross-splicing across presets or providers while being computable before stages run.
+    fn memo_salt(kind: ProviderKind, config: &DenseConfig, route_label: &str) -> Vec<u8> {
+        format!(
+            "{kind:?}|{route_label}|{}",
+            serde_json::to_string(config).unwrap_or_default()
+        )
+        .into_bytes()
+    }
+
     /// Apply the turn-stability memo to a freshly compressed `result`, in place. Replays an
     /// already-seen conversation prefix's compressed `content` verbatim (keeping the provider
     /// prefix cache warm) without recording this candidate. On reuse it recomputes
     /// `input_tokens_after` over the rewritten body so the recorded savings reflect what is
     /// actually sent. No-op (full stateless behavior) when the flag is off, the n-gram carve-out
     /// applies, or the JSON can't be re-parsed.
-    fn apply_turn_memo(
+    fn apply_turn_memo_with_salt(
         config: &DenseConfig,
         memo: &Memo,
+        salt: &[u8],
         kind: ProviderKind,
-        original_body: &str,
+        original: &Value,
         result: &mut llmtrim_core::CompressResult,
     ) {
         if !config.memo {
@@ -4844,30 +5950,11 @@ mod imp {
         if ngram_ran {
             return;
         }
-        let (Ok(original), Ok(mut compressed)) = (
-            serde_json::from_str::<serde_json::Value>(original_body),
-            serde_json::from_str::<serde_json::Value>(&result.request_json),
-        ) else {
+        let Ok(mut compressed) = serde_json::from_str::<serde_json::Value>(&result.request_json)
+        else {
             return;
         };
-        // Scope the memo to this request's compression context: the same conversation under a
-        // different provider kind or effective config produces different compressed bytes —
-        // replaying across contexts would splice one preset's compression into another's output.
-        // The top-level config alone is NOT enough: under `auto` it is identical every turn even
-        // when per-request routing flips presets (a turn that adds tools routes `rag` → `agent`),
-        // so the salt also folds in the effective STAGE LINEUP this run executed (routing-
-        // determined, content-independent). Any context flip = cold start, never a cross-splice.
-        let lineup: String = result
-            .stages
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let salt = format!(
-            "{kind:?}|{lineup}|{}",
-            serde_json::to_string(config).unwrap_or_default()
-        );
-        let reused = llmtrim_core::memo::replay(memo, salt.as_bytes(), &original, &mut compressed);
+        let reused = llmtrim_core::memo::replay(memo, salt, original, &mut compressed);
         if reused == 0 {
             // Either nothing matched (cold prefix) or an unmodelled shape: `compressed` is
             // unchanged from `result.request_json`, so leave the result (and its counts) as-is.
@@ -4895,34 +5982,25 @@ mod imp {
         result.request_json = rewritten;
     }
 
-    /// Commit exactly the selected wire body after all token and admission gates accepted it.
-    fn record_turn_memo(
+    /// Build a deferred memo commit (applied only after upstream commits content / 2xx) carrying
+    /// explicit per-block compression provenance.
+    fn build_deferred_memo_commit(
         config: &DenseConfig,
-        memo: &Memo,
-        kind: ProviderKind,
-        original_body: &str,
+        salt: &[u8],
+        original: &Value,
         result: &llmtrim_core::CompressResult,
-    ) {
+        block_provenance: BTreeMap<(usize, u32), BlockProvenance>,
+    ) -> Option<DeferredMemoCommit> {
         if !config.memo || result.stages.iter().any(|s| s.applied && s.name == "ngram") {
-            return;
+            return None;
         }
-        let (Ok(original), Ok(forwarded)) = (
-            serde_json::from_str::<Value>(original_body),
-            serde_json::from_str::<Value>(&result.request_json),
-        ) else {
-            return;
-        };
-        let lineup = result
-            .stages
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let salt = format!(
-            "{kind:?}|{lineup}|{}",
-            serde_json::to_string(config).unwrap_or_default()
-        );
-        llmtrim_core::memo::record(memo, salt.as_bytes(), &original, &forwarded);
+        let forwarded: Value = serde_json::from_str(&result.request_json).ok()?;
+        Some(DeferredMemoCommit {
+            salt: salt.to_vec(),
+            original: Arc::new(original.clone()),
+            forwarded: Arc::new(forwarded),
+            block_provenance,
+        })
     }
 
     /// Owns the accumulated response bytes; on drop (stream complete/aborted) it measures
@@ -4930,8 +6008,12 @@ mod imp {
     struct Finalize {
         acc: Arc<Mutex<Vec<u8>>>,
         pending: Option<Pending>,
-        ledger: Sender<Record>,
+        ledger: Sender<LedgerWrite>,
         breakdown_ledger: Sender<BreakdownPayload>,
+        /// True only when the upstream returned a committed 2xx HTTP status.
+        http_success: bool,
+        /// Shared 64-slot 2-minute incoming-request retry dedup ring for v1.1 stage savings.
+        retry_dedup: Option<Arc<Mutex<RetryDedupRing>>>,
         /// When this Finalize was built (≈ response-stream start). Used only for ghost
         /// `duration_ms=` on stderr.
         started_at: std::time::Instant,
@@ -4941,7 +6023,7 @@ mod imp {
         fn new(
             acc: Arc<Mutex<Vec<u8>>>,
             pending: Option<Pending>,
-            ledger: Sender<Record>,
+            ledger: Sender<LedgerWrite>,
             breakdown_ledger: Sender<BreakdownPayload>,
         ) -> Self {
             Self {
@@ -4949,8 +6031,20 @@ mod imp {
                 pending,
                 ledger,
                 breakdown_ledger,
+                http_success: false,
+                retry_dedup: None,
                 started_at: std::time::Instant::now(),
             }
+        }
+
+        fn with_http_success(mut self, http_success: bool) -> Self {
+            self.http_success = http_success;
+            self
+        }
+
+        fn with_retry_dedup(mut self, retry_dedup: Arc<Mutex<RetryDedupRing>>) -> Self {
+            self.retry_dedup = Some(retry_dedup);
+            self
         }
     }
 
@@ -5023,11 +6117,28 @@ mod imp {
             if let Some(x) = build_breakdown(&p, &usage) {
                 let _ = self.breakdown_ledger.send(x);
             }
+            // Only attribute v1.1 per-stage savings on a committed 2xx turn (no non-success
+            // outcome, no embedded error frame) whose incoming request hash has not already
+            // committed in the 64-slot 2-minute dedup ring.
+            let committed_success =
+                self.http_success && ghost_outcome.is_none() && !is_sub_fallback_body(&buf);
+            let stages = if committed_success && !p.stage_savings.is_empty() {
+                let is_fresh = match (p.incoming_req_hash, &self.retry_dedup) {
+                    (Some(hash), Some(ring)) => ring
+                        .lock()
+                        .map(|mut r| r.check_and_record(hash))
+                        .unwrap_or(true),
+                    _ => true,
+                };
+                is_fresh.then_some(p.stage_savings)
+            } else {
+                None
+            };
             let mut rec = record_from(p, usage);
             if let Some(outcome) = ghost_outcome {
                 rec.outcome = Some(outcome.into());
             }
-            let _ = self.ledger.send(rec);
+            let _ = self.ledger.send(LedgerWrite::with_stages(rec, stages));
         }
     }
 
@@ -5445,8 +6556,8 @@ mod imp {
         let ca = LeafCertAuthority::new(issuer, mitm_server_crypto_provider());
 
         // Ledger writes go to a dedicated thread (rusqlite isn't async); the handler just
-        // sends Records over the channel.
-        let (tx, rx) = std::sync::mpsc::channel::<Record>();
+        // sends LedgerWrites over the channel.
+        let (tx, rx) = std::sync::mpsc::channel::<LedgerWrite>();
         let (breakdown_tx, breakdown_rx) = std::sync::mpsc::channel::<BreakdownPayload>();
         std::thread::spawn(move || {
             if let Ok(tracker) = Tracker::open() {
@@ -5455,8 +6566,15 @@ mod imp {
                 // configured age retention) across a long-running daemon's uptime.
                 const PRUNE_EVERY: u64 = 1_000;
                 let mut since_prune: u64 = 0;
-                for rec in rx {
-                    let _ = tracker.record(&rec);
+                for write in rx {
+                    match write.stages {
+                        Some(ref stages) if !stages.is_empty() => {
+                            let _ = tracker.record_with_stages(&write.record, stages);
+                        }
+                        _ => {
+                            let _ = tracker.record(&write.record);
+                        }
+                    }
                     since_prune += 1;
                     if since_prune >= PRUNE_EVERY {
                         since_prune = 0;
@@ -5509,8 +6627,12 @@ mod imp {
         // settings, then snapshotted onto the handler.
         let exclusions = llmtrim_core::config::exclusions();
 
+        let loaded_config = Arc::new(DenseConfig::load_for_interceptor());
+        let enable_recall = RuntimeConfig::get().first_arrival_recall
+            || loaded_config.ccr
+            || loaded_config.auto;
         let handler = Interceptor {
-            config: Arc::new(DenseConfig::load_for_interceptor()),
+            config: loaded_config,
             ledger: tx,
             breakdown_ledger: breakdown_tx,
             // `ensure_ca` above just reconciled the CA + sidecar, so this is exactly what the
@@ -5518,9 +6640,9 @@ mod imp {
             domains: Arc::new(covered_domains()),
             // One process-wide turn-stability memo, shared across the per-request handler clones.
             memo: Arc::new(Memo::with_capacity(llmtrim_core::memo::DEFAULT_CAPACITY)),
-            recall: RuntimeConfig::get()
-                .first_arrival_recall
-                .then(|| crate::recall::from_runtime(RuntimeConfig::get())),
+            recall: enable_recall.then(|| crate::recall::from_runtime(RuntimeConfig::get())),
+            tool_stub_breaker: Arc::new(Mutex::new(ToolStubCircuitBreaker::new())),
+            retry_dedup: Arc::new(Mutex::new(RetryDedupRing::new())),
             pending: None,
             streaming: false,
             http: BufferedHttp::new(upstream_proxy.as_deref())
@@ -7798,9 +8920,10 @@ mod imp {
                  data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n\
                  data: {\"type\":\"message_stop\"}\n\n",
             )));
-            let out = probe_sse_head(body)
+            let (out, committed) = probe_sse_head(body)
                 .await
                 .expect("a good stream must not fail over");
+            assert!(committed, "message_start must mark the stream committed");
             let bytes = out.collect().await.unwrap().to_bytes();
             let text = String::from_utf8_lossy(&bytes);
             assert!(text.contains("message_start"), "head is replayed");
@@ -7906,10 +9029,7 @@ mod imp {
 
         /// Build a minimal `Interceptor` wired to an in-process mpsc ledger.
         /// Returns the handler and the receiver for asserting emitted records.
-        fn make_interceptor() -> (
-            Interceptor,
-            std::sync::mpsc::Receiver<crate::tracking::Record>,
-        ) {
+        fn make_interceptor() -> (Interceptor, std::sync::mpsc::Receiver<LedgerWrite>) {
             let (tx, rx) = std::sync::mpsc::channel();
             // The breakdown ledger is drained into a channel the tests ignore.
             let (breakdown_tx, _breakdown_rx) = std::sync::mpsc::channel();
@@ -7920,6 +9040,8 @@ mod imp {
                 domains: Arc::new(intercept_domains().into_iter().collect()),
                 memo: Arc::new(Memo::with_capacity(llmtrim_core::memo::DEFAULT_CAPACITY)),
                 recall: None,
+                tool_stub_breaker: Arc::new(Mutex::new(ToolStubCircuitBreaker::new())),
+                retry_dedup: Arc::new(Mutex::new(RetryDedupRing::new())),
                 pending: None,
                 streaming: false,
                 http: BufferedHttp::new(None).expect("test HTTP client"),
@@ -7981,6 +9103,12 @@ mod imp {
                 reroute: None,
                 fallback: None,
                 compact: None,
+                effective_backend: EffectiveBackend::Unknown,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
             };
             // Provider billed: 120 cached read, 30 cache write, 50 fresh (sum 200), 40 output.
             let usage = ResponseUsage {
@@ -8577,6 +9705,12 @@ mod imp {
                 reroute: None,
                 fallback: None,
                 compact: None,
+                effective_backend: EffectiveBackend::Unknown,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
             });
 
             let bad_resp = Response::builder()
@@ -8636,6 +9770,12 @@ mod imp {
                 reroute: None,
                 fallback: None,
                 compact: None,
+                effective_backend: EffectiveBackend::Unknown,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
             });
 
             let bad_resp = Response::builder()
@@ -8688,6 +9828,12 @@ mod imp {
                 reroute: None,
                 fallback: None,
                 compact: None,
+                effective_backend: EffectiveBackend::Unknown,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
             });
 
             let unprocessable = Response::builder()
@@ -8741,6 +9887,12 @@ mod imp {
                     reroute: None,
                     fallback: None,
                     compact: None,
+                    effective_backend: EffectiveBackend::Unknown,
+                    toolset_hash: 0,
+                    tool_stub_ran: false,
+                    deferred_memo: None,
+                    stage_savings: StageSavings::default(),
+                    incoming_req_hash: None,
                 });
 
                 let resp = Response::builder()
@@ -8798,6 +9950,12 @@ mod imp {
                 reroute: None,
                 fallback: None,
                 compact: None,
+                effective_backend: EffectiveBackend::Unknown,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
             });
 
             let sse_chunks = concat!(
@@ -8896,6 +10054,12 @@ mod imp {
                 reroute: None,
                 fallback: None,
                 compact: None,
+                effective_backend: EffectiveBackend::Unknown,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
             });
 
             // The complete SSE payload.
@@ -9001,6 +10165,12 @@ mod imp {
                 reroute: None,
                 fallback: None,
                 compact: None,
+                effective_backend: EffectiveBackend::Unknown,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
             });
 
             // Three Anthropic-shaped chunks; the client will consume only the first then drop.
@@ -9095,6 +10265,12 @@ mod imp {
                 reroute: None,
                 fallback: None,
                 compact: None,
+                effective_backend: EffectiveBackend::Unknown,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: None,
             });
 
             // Zero-chunk stream: body ends immediately.
@@ -9196,6 +10372,778 @@ mod imp {
             assert!(
                 !debug_str.contains("(unsecured)"),
                 "ProxyConnector must have a TLS connector for the origin leg (from_proxy + set_tls). Debug: {debug_str}"
+            );
+        }
+
+        // ── v1.1 Task 11/13/14 tests ─────────────────────────────────────────
+
+        #[test]
+        fn tool_stub_circuit_breaker_is_backend_and_toolset_scoped() {
+            let mut breaker = ToolStubCircuitBreaker::with_limits(Duration::from_secs(60), 4);
+            let t0 = Instant::now();
+
+            let tools_a = serde_json::json!([
+                {"name": "Alpha", "input_schema": {"type": "object", "properties": {"x": {"type": "string"}}}}
+            ]);
+            let tools_a_with_cache = serde_json::json!([
+                {
+                    "name": "Alpha",
+                    "cache_control": {"type": "ephemeral"},
+                    "input_schema": {
+                        "properties": {"x": {"type": "string", "cache_control": {"type": "ephemeral"}}},
+                        "type": "object"
+                    }
+                }
+            ]);
+            let tools_b = serde_json::json!([
+                {"name": "Beta", "input_schema": {"type": "object"}}
+            ]);
+
+            let hash_a = full_toolset_hash(Some(&tools_a));
+            let hash_a_cache = full_toolset_hash(Some(&tools_a_with_cache));
+            let hash_b = full_toolset_hash(Some(&tools_b));
+            assert_ne!(hash_a, 0);
+            assert_eq!(
+                hash_a, hash_a_cache,
+                "cache_control and key ordering must not change full_toolset_hash"
+            );
+            assert_ne!(hash_a, hash_b, "different toolsets must hash differently");
+
+            // Opening (OpenAiCompatible, hash_a) must NOT affect AnthropicDirect or hash_b.
+            breaker.open_at(EffectiveBackend::OpenAiCompatible, hash_a, t0);
+            assert!(breaker.is_open_at(EffectiveBackend::OpenAiCompatible, hash_a, t0));
+            assert!(
+                !breaker.is_open_at(EffectiveBackend::AnthropicDirect, hash_a, t0),
+                "AnthropicDirect must remain closed after OpenAiCompatible 400"
+            );
+            assert!(
+                !breaker.is_open_at(EffectiveBackend::GeminiCompatible, hash_a, t0),
+                "GeminiCompatible must remain closed after OpenAiCompatible 400"
+            );
+            assert!(
+                !breaker.is_open_at(EffectiveBackend::OpenAiCompatible, hash_b, t0),
+                "different toolset_hash must remain closed"
+            );
+
+            // TTL expiration closes the breaker.
+            assert!(
+                !breaker.is_open_at(
+                    EffectiveBackend::OpenAiCompatible,
+                    hash_a,
+                    t0 + Duration::from_secs(61)
+                ),
+                "expired entry must close automatically"
+            );
+
+            // Capacity bound evicts the oldest entry.
+            let t1 = t0 + Duration::from_secs(100);
+            for i in 1u64..=5 {
+                breaker.open_at(
+                    EffectiveBackend::OpenAiCompatible,
+                    i,
+                    t1 + Duration::from_secs(i),
+                );
+            }
+            assert!(
+                !breaker.is_open_at(EffectiveBackend::OpenAiCompatible, 1, t1 + Duration::from_secs(10)),
+                "oldest entry must be evicted when capacity (4) is exceeded"
+            );
+            assert!(
+                breaker.is_open_at(EffectiveBackend::OpenAiCompatible, 5, t1 + Duration::from_secs(10)),
+                "newest entry must remain open"
+            );
+        }
+
+        #[tokio::test]
+        async fn handle_response_inner_400_with_tool_stub_opens_backend_breaker_and_replays() {
+            let replay_body = r#"{"id":"msg_replayed","usage":{"output_tokens":5}}"#;
+            let port = stub_http_server("HTTP/1.1 200 OK", replay_body);
+            let (mut handler, rx) = make_interceptor();
+
+            let toolset_hash = full_toolset_hash(Some(&serde_json::json!([
+                {"name": "Read", "input_schema": {"type": "object"}}
+            ])));
+
+            handler.pending = Some(Pending {
+                provider: ProviderKind::Anthropic,
+                model: Some("gpt-5".to_string()),
+                tokenizer: "tiktoken".to_string(),
+                exact: true,
+                input_before: 500,
+                input_after: 300,
+                compress_micros: 1_000,
+                plan: "[]".to_string(),
+                original: Some(OriginalRequest {
+                    url: format!("http://127.0.0.1:{port}/v1/messages"),
+                    headers: vec![("content-type".to_string(), "application/json".to_string())],
+                    body: br#"{"model":"gpt-5","tools":[{"name":"Read"}]}"#.to_vec(),
+                }),
+                output_shaped: false,
+                frozen_input_tokens: None,
+                breakdown: None,
+                reroute: None,
+                fallback: None,
+                compact: None,
+                effective_backend: EffectiveBackend::OpenAiCompatible,
+                toolset_hash,
+                tool_stub_ran: true,
+                deferred_memo: None,
+                stage_savings: StageSavings {
+                    dedup_delta: 0,
+                    ccr: 0,
+                    tool_stub: 200,
+                },
+                incoming_req_hash: Some(42),
+            });
+
+            let bad_resp = Response::builder()
+                .status(400)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"error":"invalid tool schema"}"#))
+                .expect("build 400");
+
+            let out = handler.handle_response_inner(bad_resp).await;
+            assert_eq!(out.status().as_u16(), 200, "original must be replayed");
+            assert_eq!(drain_body(out.into_body()).await, replay_body.as_bytes());
+
+            // Breaker is open for (OpenAiCompatible, toolset_hash), closed for AnthropicDirect.
+            let mut breaker = handler.tool_stub_breaker.lock().unwrap();
+            assert!(breaker.is_open(EffectiveBackend::OpenAiCompatible, toolset_hash));
+            assert!(!breaker.is_open(EffectiveBackend::AnthropicDirect, toolset_hash));
+
+            // Replay emitted zero savings and no stage savings.
+            let rec = rx.recv_timeout(Duration::from_secs(2)).expect("record");
+            assert_eq!(rec.input_after, rec.input_before);
+            assert!(rec.stages.is_none());
+        }
+
+        #[test]
+        fn retry_dedup_ring_deduplicates_incoming_hash_and_respects_window_and_capacity() {
+            let mut ring = RetryDedupRing::with_window(Duration::from_secs(120));
+            let t0 = Instant::now();
+
+            // Two requests with identical raw incoming bytes (even if outgoing wire bytes differ
+            // due to fresh CSPRNG `r_...` handles) share the same incoming_req_hash.
+            let raw_req = br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"run tests"}]}"#;
+            let h1 = hash_incoming_request(raw_req);
+            let h2 = hash_incoming_request(raw_req);
+            assert_eq!(h1, h2);
+
+            assert!(
+                ring.check_and_record_at(h1, t0),
+                "first committed 200 OK must be accepted"
+            );
+            assert!(
+                !ring.check_and_record_at(h2, t0 + Duration::from_secs(30)),
+                "retry within 2-minute window must be deduplicated"
+            );
+            assert!(
+                ring.check_and_record_at(h2, t0 + Duration::from_secs(121)),
+                "request after 2-minute window must be accepted again"
+            );
+
+            // 64-slot ring eviction: fill 64 distinct hashes, evicting the oldest.
+            let t1 = t0 + Duration::from_secs(300);
+            assert!(ring.check_and_record_at(9000, t1));
+            for i in 1..=(RETRY_DEDUP_SLOTS as u64) {
+                assert!(ring.check_and_record_at(9000 + i, t1 + Duration::from_millis(i)));
+            }
+            assert!(
+                ring.check_and_record_at(9000, t1 + Duration::from_secs(10)),
+                "oldest hash must be evicted after 64 distinct commits"
+            );
+        }
+
+        #[tokio::test]
+        async fn finalize_dedups_stage_savings_only_on_committed_2xx() {
+            let (tx, rx) = std::sync::mpsc::channel::<LedgerWrite>();
+            let (btx, _brx) = std::sync::mpsc::channel::<BreakdownPayload>();
+            let ring = Arc::new(Mutex::new(RetryDedupRing::new()));
+
+            let raw_in = br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#;
+            let req_hash = hash_incoming_request(raw_in);
+            let savings = StageSavings {
+                dedup_delta: 400,
+                ccr: 900,
+                tool_stub: 150,
+            };
+
+            let make_pending = || Pending {
+                provider: ProviderKind::Anthropic,
+                model: Some("claude-sonnet-4".to_string()),
+                tokenizer: "approx".to_string(),
+                exact: false,
+                input_before: 2000,
+                input_after: 550,
+                compress_micros: 1_000,
+                plan: "[]".to_string(),
+                original: None,
+                output_shaped: false,
+                frozen_input_tokens: None,
+                breakdown: None,
+                reroute: None,
+                fallback: None,
+                compact: None,
+                effective_backend: EffectiveBackend::AnthropicDirect,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: None,
+                stage_savings: savings,
+                incoming_req_hash: Some(req_hash),
+            };
+
+            let ok_sse = concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":550,\"output_tokens\":1}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+            );
+
+            // 1. Failed turn (HTTP 500): must NOT attribute stage savings and must NOT consume
+            //    the dedup ring slot.
+            {
+                let acc = Arc::new(Mutex::new(b"{\"type\":\"error\"}".to_vec()));
+                let _f = Finalize::new(acc, Some(make_pending()), tx.clone(), btx.clone())
+                    .with_http_success(false)
+                    .with_retry_dedup(ring.clone());
+            }
+            let w0 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(w0.stages.is_none(), "non-2xx must not record stage savings");
+
+            // 2. First committed 200 OK retry: MUST attribute stage savings.
+            {
+                let acc = Arc::new(Mutex::new(ok_sse.as_bytes().to_vec()));
+                let _f = Finalize::new(acc, Some(make_pending()), tx.clone(), btx.clone())
+                    .with_http_success(true)
+                    .with_retry_dedup(ring.clone());
+            }
+            let w1 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(w1.stages, Some(savings));
+
+            // 3. Duplicate committed 200 OK within 2 minutes (same incoming hash): MUST NOT
+            //    double-count stage savings.
+            {
+                let acc = Arc::new(Mutex::new(ok_sse.as_bytes().to_vec()));
+                let _f = Finalize::new(acc, Some(make_pending()), tx.clone(), btx.clone())
+                    .with_http_success(true)
+                    .with_retry_dedup(ring.clone());
+            }
+            let w2 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(
+                w2.stages.is_none(),
+                "duplicate committed 200 OK within 2 minutes must suppress stage savings"
+            );
+        }
+
+        #[test]
+        fn route_context_resolves_backends_capabilities_and_cache_rates() {
+            use crate::reroute::SubProvider;
+            use crate::reroute::route::RequestRoute;
+
+            // Direct ProviderKinds
+            assert_eq!(
+                resolve_effective_backend(ProviderKind::Anthropic, None, None, None, None),
+                EffectiveBackend::AnthropicDirect
+            );
+            assert_eq!(
+                resolve_effective_backend(ProviderKind::OpenAi, None, None, None, None),
+                EffectiveBackend::OpenAiCompatible
+            );
+            assert_eq!(
+                resolve_effective_backend(ProviderKind::Google, None, None, None, None),
+                EffectiveBackend::GeminiCompatible
+            );
+
+            // All 4 SubProvider variants
+            assert_eq!(
+                resolve_effective_backend(
+                    ProviderKind::Anthropic,
+                    Some(SubProvider::Codex),
+                    None,
+                    None,
+                    None
+                ),
+                EffectiveBackend::OpenAiCompatible
+            );
+            assert_eq!(
+                resolve_effective_backend(
+                    ProviderKind::Anthropic,
+                    Some(SubProvider::Grok),
+                    None,
+                    None,
+                    None
+                ),
+                EffectiveBackend::OpenAiCompatible
+            );
+            assert_eq!(
+                resolve_effective_backend(
+                    ProviderKind::Anthropic,
+                    Some(SubProvider::Kimi),
+                    None,
+                    None,
+                    None
+                ),
+                EffectiveBackend::OpenAiCompatible
+            );
+            assert_eq!(
+                resolve_effective_backend(
+                    ProviderKind::Anthropic,
+                    Some(SubProvider::CliProxy),
+                    None,
+                    Some("gpt-5"),
+                    None
+                ),
+                EffectiveBackend::OpenAiCompatible
+            );
+            assert_eq!(
+                resolve_effective_backend(
+                    ProviderKind::Anthropic,
+                    Some(SubProvider::CliProxy),
+                    Some("gemini"),
+                    Some("gemini-2.5-pro"),
+                    None
+                ),
+                EffectiveBackend::GeminiCompatible
+            );
+            assert_eq!(
+                resolve_effective_backend(
+                    ProviderKind::Anthropic,
+                    Some(SubProvider::CliProxy),
+                    Some("claude"),
+                    Some("claude-sonnet-4"),
+                    None
+                ),
+                EffectiveBackend::AnthropicDirect
+            );
+
+            // Per-request RequestRoute marker overrides ProviderKind::Anthropic
+            let codex_marker = RequestRoute {
+                provider: SubProvider::Codex,
+                model: Some("gpt-5".to_string()),
+            };
+            assert_eq!(
+                resolve_effective_backend(
+                    ProviderKind::Anthropic,
+                    None,
+                    None,
+                    None,
+                    Some(&codex_marker)
+                ),
+                EffectiveBackend::OpenAiCompatible
+            );
+
+            // RecallCapability & tool_describe_available detection
+            let mcp_body = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "tools": [
+                    {"name": "Bash", "input_schema": {"type": "object"}},
+                    {"name": "mcp__llmtrim__llmtrim_recall_query", "input_schema": {"type": "object"}},
+                    {"name": "mcp__llmtrim__llmtrim_tool_describe", "input_schema": {"type": "object"}}
+                ]
+            });
+            assert_eq!(
+                detect_recall_capability(&mcp_body, true),
+                RecallCapability::McpTool
+            );
+            assert!(detect_tool_describe_available(&mcp_body));
+
+            let bare_mcp_body = serde_json::json!({
+                "model": "gpt-4o",
+                "tools": [
+                    {"type": "function", "function": {"name": "llmtrim_recall_query", "parameters": {"type": "object"}}},
+                    {"type": "function", "function": {"name": "llmtrim_tool_describe", "parameters": {"type": "object"}}}
+                ]
+            });
+            assert_eq!(
+                detect_recall_capability(&bare_mcp_body, false),
+                RecallCapability::McpTool
+            );
+            assert!(detect_tool_describe_available(&bare_mcp_body));
+
+            let bash_only = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}]
+            });
+            assert_eq!(
+                detect_recall_capability(&bash_only, true),
+                RecallCapability::CliBash
+            );
+            assert_eq!(
+                detect_recall_capability(&bash_only, false),
+                RecallCapability::None
+            );
+            assert!(!detect_tool_describe_available(&bash_only));
+
+            let readonly = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "tools": [{"name": "Read", "input_schema": {"type": "object"}}]
+            });
+            assert_eq!(
+                detect_recall_capability(&readonly, true),
+                RecallCapability::None
+            );
+
+            // Cache rates populated from pricing table for known models, None for unknown.
+            let (ctx, _) = resolve_route_context(
+                &mcp_body,
+                ProviderKind::Anthropic,
+                "sess-1".into(),
+                true,
+                None,
+                &RouteHint::default(),
+            );
+            assert_eq!(ctx.backend, EffectiveBackend::AnthropicDirect);
+            assert_eq!(ctx.recall_cap, RecallCapability::McpTool);
+            assert!(ctx.tool_describe_available);
+            if let Some((first_turn, cache_write, cache_read)) = ctx.cache_rates {
+                assert!((first_turn - 1.25).abs() < 1e-4);
+                assert!((cache_write - 1.25).abs() < 1e-4);
+                assert!((cache_read - 0.10).abs() < 1e-4);
+            }
+            assert_eq!(
+                cache_rates_for(
+                    EffectiveBackend::OpenAiCompatible,
+                    ProviderKind::OpenAi,
+                    Some("unknown-model-xyz-9999")
+                ),
+                None
+            );
+        }
+
+        #[test]
+        fn sse_pre_commit_buffer_hygiene_and_deferred_memo_commit() {
+            let memo = Arc::new(Memo::with_capacity(64));
+            let orig_val = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "messages": [{"role": "user", "content": "hello world"}]
+            });
+            let fwd_val = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "messages": [{"role": "user", "content": "hello"}]
+            });
+            let deferred = DeferredMemoCommit {
+                salt: b"test-salt".to_vec(),
+                original: Arc::new(orig_val.clone()),
+                forwarded: Arc::new(fwd_val.clone()),
+                block_provenance: BTreeMap::new(),
+            };
+
+            // Case 1: Pre-commit ping keeps retry buffers alive and does NOT commit memo;
+            // first committed content frame (`message_start`) commits memo AND drops buffers.
+            let mut pc = PreCommitState {
+                memo: Arc::clone(&memo),
+                deferred_memo: Some(deferred.clone()),
+                original: Some(OriginalRequest {
+                    url: "https://api.anthropic.com/v1/messages".into(),
+                    headers: vec![],
+                    body: b"raw-body".to_vec(),
+                }),
+                fallback: Some(FallbackInfo {
+                    providers: vec!["codex".into()],
+                    anthropic_body: b"raw-unstubbed".to_vec(),
+                    session_id: Some("s1".into()),
+                }),
+                reroute_replay: None,
+                committed: false,
+                failed_pre_commit: false,
+                provider: ProviderKind::Anthropic,
+                seen: Vec::new(),
+            };
+
+            assert!(pc.has_retry_buffers());
+            assert!(!pc.is_committed());
+            assert!(memo.is_empty());
+
+            // Ping frame does not commit content — buffers MUST stay alive!
+            pc.observe_chunk(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+            assert!(
+                pc.has_retry_buffers(),
+                "raw retry/failover buffers must stay alive during pre-commit SSE peek"
+            );
+            assert!(!pc.is_committed());
+            assert!(memo.is_empty(), "memo must not commit before content");
+
+            // First committed content frame commits memo and immediately releases buffers.
+            pc.observe_chunk(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}\n\n");
+            assert!(pc.is_committed());
+            assert!(
+                !pc.has_retry_buffers(),
+                "raw retry/failover buffers must be released immediately on sse_committed_content"
+            );
+            assert!(!memo.is_empty(), "deferred memo must commit on content frame");
+
+            // Case 2: Pre-commit SSE `error` frame must NOT commit memo.
+            let memo_err = Arc::new(Memo::with_capacity(64));
+            let mut pc_err = PreCommitState {
+                memo: Arc::clone(&memo_err),
+                deferred_memo: Some(deferred),
+                original: Some(OriginalRequest {
+                    url: "https://api.anthropic.com/v1/messages".into(),
+                    headers: vec![],
+                    body: b"raw-body".to_vec(),
+                }),
+                fallback: None,
+                reroute_replay: None,
+                committed: false,
+                failed_pre_commit: false,
+                provider: ProviderKind::Anthropic,
+                seen: Vec::new(),
+            };
+            pc_err.observe_chunk(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+            );
+            assert!(!pc_err.is_committed());
+            assert!(
+                memo_err.is_empty(),
+                "pre-commit SSE error must not commit deferred memo"
+            );
+        }
+
+        #[test]
+        fn compress_blocking_registers_tool_schemas_and_touches_pinned_handles() {
+            let store = crate::recall::RecallStore::new(crate::recall::Limits::default());
+            let memo = Memo::with_capacity(64);
+            let cfg = DenseConfig::preset("agent").unwrap();
+
+            // Pre-admit a handle that appears in a frozen Turn 1 memo entry.
+            let crate::recall::Admission::Stored(handle) = store
+                .admit_with_meta("sess-pin", b"large tool output payload".to_vec(), None)
+                .unwrap()
+            else {
+                panic!("expected fresh admission");
+            };
+
+            let turn1 = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "tools": [
+                    {
+                        "name": "MyCustomTool",
+                        "description": "Does custom things",
+                        "input_schema": {"type": "object", "properties": {"a": {"type": "string"}}}
+                    },
+                    {
+                        "name": "mcp__llmtrim__llmtrim_recall_query",
+                        "input_schema": {"type": "object"}
+                    }
+                ],
+                "messages": [
+                    {"role": "user", "content": "ERROR repeated line\n".repeat(40)}
+                ]
+            });
+            let body1 = serde_json::to_vec(&turn1).unwrap();
+            let (_json1, pending1) = compress_blocking_with_route(
+                &cfg,
+                &body1,
+                ProviderKind::Anthropic,
+                None,
+                &memo,
+                Some(&store),
+                Some("sess-pin".into()),
+                &RouteHint::default(),
+            )
+            .expect("turn 1 should compress");
+
+            // Tool schema must be registered in RecallStore for DESCRIBE IPC.
+            let described = store
+                .describe_tool("MyCustomTool")
+                .expect("raw tool schema must be registered");
+            assert!(described.contains("Does custom things"));
+            let keyed = format!("{:016x}:MyCustomTool", pending1.toolset_hash);
+            assert!(store.describe_tool(&keyed).is_some());
+
+            // Deferred memo must NOT be committed yet before upstream responds!
+            assert!(
+                memo.is_empty(),
+                "compress_blocking must defer memo commit until upstream commits"
+            );
+            let deferred = pending1
+                .deferred_memo
+                .expect("net win must attach DeferredMemoCommit");
+            // Simulate upstream commit with a synthetic recall handle inside Turn 1's stored item.
+            let mut forwarded_with_handle = (*deferred.forwarded).clone();
+            forwarded_with_handle["messages"][0]["content"] =
+                serde_json::Value::String(format!("[llmtrim:ccr handle={handle}]"));
+            llmtrim_core::memo::record_with_provenance(
+                &memo,
+                &deferred.salt,
+                &deferred.original,
+                &forwarded_with_handle,
+                &deferred.block_provenance,
+            );
+            assert!(!memo.is_empty());
+
+            // Turn 2 inspects prefix, finds `live_tail_start == 1` and `handle`, and touches pin.
+            let inspection = llmtrim_core::memo::inspect_prefix(&memo, &deferred.salt, &turn1);
+            assert_eq!(inspection.live_tail_start, 1);
+            assert_eq!(inspection.emitted_handles, vec![handle.clone()]);
+            assert!(store.get(&handle).is_ok());
+        }
+
+        #[tokio::test]
+        async fn handle_response_inner_defers_memo_until_sse_content_commits() {
+            let (mut handler, _rx) = make_interceptor();
+            let orig_val = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "messages": [{"role": "user", "content": "raw text"}]
+            });
+            let fwd_val = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "messages": [{"role": "user", "content": "trimmed"}]
+            });
+
+            // 1. Pre-commit SSE error must NOT commit deferred memo.
+            handler.pending = Some(Pending {
+                provider: ProviderKind::Anthropic,
+                model: Some("claude-sonnet-4".into()),
+                tokenizer: "approx".into(),
+                exact: false,
+                input_before: 100,
+                input_after: 50,
+                compress_micros: 100,
+                plan: "[]".into(),
+                original: Some(OriginalRequest {
+                    url: "https://api.anthropic.com/v1/messages".into(),
+                    headers: vec![],
+                    body: b"raw".to_vec(),
+                }),
+                output_shaped: false,
+                frozen_input_tokens: None,
+                breakdown: None,
+                reroute: None,
+                fallback: None,
+                compact: None,
+                effective_backend: EffectiveBackend::AnthropicDirect,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: Some(DeferredMemoCommit {
+                    salt: b"sse-test".to_vec(),
+                    original: Arc::new(orig_val.clone()),
+                    forwarded: Arc::new(fwd_val.clone()),
+                    block_provenance: BTreeMap::new(),
+                }),
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: Some(1),
+            });
+
+            let err_stream = hudsucker::futures::stream::iter(vec![
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                    b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+                )),
+            ]);
+            let resp = Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(err_stream))
+                .unwrap();
+            let out = handler.handle_response_inner(resp).await;
+            assert!(
+                handler.memo.is_empty(),
+                "memo must not commit on raw 200 OK headers"
+            );
+            let _ = drain_body(out.into_body()).await;
+            assert!(
+                handler.memo.is_empty(),
+                "memo must not commit after a pre-commit SSE error frame"
+            );
+
+            // 2. Committed SSE content frame DOES commit deferred memo.
+            handler.pending = Some(Pending {
+                provider: ProviderKind::Anthropic,
+                model: Some("claude-sonnet-4".into()),
+                tokenizer: "approx".into(),
+                exact: false,
+                input_before: 100,
+                input_after: 50,
+                compress_micros: 100,
+                plan: "[]".into(),
+                original: Some(OriginalRequest {
+                    url: "https://api.anthropic.com/v1/messages".into(),
+                    headers: vec![],
+                    body: b"raw".to_vec(),
+                }),
+                output_shaped: false,
+                frozen_input_tokens: None,
+                breakdown: None,
+                reroute: None,
+                fallback: None,
+                compact: None,
+                effective_backend: EffectiveBackend::AnthropicDirect,
+                toolset_hash: 0,
+                tool_stub_ran: false,
+                deferred_memo: Some(DeferredMemoCommit {
+                    salt: b"sse-test".to_vec(),
+                    original: Arc::new(orig_val),
+                    forwarded: Arc::new(fwd_val),
+                    block_provenance: BTreeMap::new(),
+                }),
+                stage_savings: StageSavings::default(),
+                incoming_req_hash: Some(2),
+            });
+
+            let ok_stream = hudsucker::futures::stream::iter(vec![
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                    b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n",
+                )),
+            ]);
+            let resp = Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(ok_stream))
+                .unwrap();
+            let out = handler.handle_response_inner(resp).await;
+            let mut body = out.into_body();
+            let _ping = body.frame().await.unwrap().unwrap();
+            assert!(
+                handler.memo.is_empty(),
+                "ping frame alone must not commit deferred memo"
+            );
+            let _start = body.frame().await.unwrap().unwrap();
+            assert!(
+                !handler.memo.is_empty(),
+                "message_start content frame must commit deferred memo immediately"
+            );
+        }
+
+        #[tokio::test]
+        async fn fallback_mode_preserves_raw_unstubbed_body_in_fallback_info() {
+            let (mut handler, _rx) = make_interceptor();
+            handler.sub = Some(crate::reroute::SubProvider::CliProxy);
+            handler.sub_fallback = true;
+            handler.sub_chain = Arc::new(vec!["anthropic".into(), "codex".into()]);
+
+            let log = "ERROR pool exhausted, retrying in 5s\n".repeat(40);
+            let raw_body = serde_json::json!({
+                "model": "claude-sonnet-4",
+                "tools": [{
+                    "name": "CustomTool",
+                    "description": "Full un-stubbed tool description",
+                    "input_schema": {"type": "object", "properties": {"x": {"type": "string"}}}
+                }],
+                "messages": [{"role": "user", "content": log}]
+            })
+            .to_string();
+
+            let req = post_request("https://api.anthropic.com/v1/messages", &raw_body);
+            let RequestOrResponse::Request(_) = handler.handle_request_inner(req).await else {
+                panic!("fallback mode with Anthropic primary must forward Request");
+            };
+            let pending = handler.pending.as_ref().expect("pending set");
+            let fb = pending
+                .fallback
+                .as_ref()
+                .expect("fallback must be armed on pending");
+            assert_eq!(
+                fb.anthropic_body,
+                raw_body.as_bytes(),
+                "mid-request /sub failover must hold the raw un-stubbed original body"
             );
         }
     }

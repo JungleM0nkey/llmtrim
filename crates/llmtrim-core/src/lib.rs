@@ -202,6 +202,18 @@ fn stages_for(_provider: ProviderKind, config: &config::DenseConfig) -> Vec<Box<
             max_desc_chars: config.tool_max_desc_chars,
         }));
     }
+    // Strict-safe, /sub-safe lazy tool-schema stubbing (after ToolStage minification and before
+    // OutputControlStage / CacheStage; default off everywhere per v1.1.1).
+    let tool_stub_mode = stages::tool_stub::ToolStubMode::parse(&config.tool_stub_mode);
+    if tool_stub_mode != stages::tool_stub::ToolStubMode::Off {
+        stages.push(Box::new(stages::ToolStubStage {
+            mode: tool_stub_mode,
+            min_tool_count: config.tool_stub_min_tool_count,
+            min_schema_tokens: config.tool_stub_min_schema_tokens,
+            min_per_tool_tokens: config.tool_stub_min_per_tool_tokens,
+            allow_translated_backends: config.tool_stub_allow_translated_backends,
+        }));
+    }
     // Stage F (output-side): request-shaping output controls (terse / Chain-of-Draft / budget).
     if config.output_control
         || config.output_compact_code

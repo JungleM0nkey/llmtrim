@@ -144,6 +144,19 @@ pub struct DenseConfig {
     pub tool_minify_schema: bool,
     /// Stage G — max characters for a tool description when trimming.
     pub tool_max_desc_chars: usize,
+    /// Strict-safe & `/sub`-safe lazy tool-schema stubbing mode: `"off"` (default everywhere per
+    /// v1.1.1), `"auto"` (stub bulky tools when toolset size/tokens exceed thresholds), or `"mcp"`
+    /// (stub bulky MCP tools whenever at least one is present).
+    pub tool_stub_mode: String,
+    /// Minimum total tool count before `tool_stub_mode = "auto"` activates.
+    pub tool_stub_min_tool_count: usize,
+    /// Minimum total serialized tool-schema tokens before `tool_stub_mode = "auto"` activates.
+    pub tool_stub_min_schema_tokens: usize,
+    /// Minimum individual tool schema tokens required before a tool is eligible for stubbing.
+    pub tool_stub_min_per_tool_tokens: usize,
+    /// Allow `stages::tool_stub` on translated backends (e.g. `/sub` OpenAI/Gemini hops). Default
+    /// `false` so only `EffectiveBackend::AnthropicDirect` is stubbed unless explicitly opted in.
+    pub tool_stub_allow_translated_backends: bool,
     /// Stage T — tool-output compression: window logs / diffs / grep output coming back
     /// from tools (the agent read path). Lossy; off by default.
     pub toolout: bool,
@@ -293,6 +306,11 @@ impl DenseConfig {
             tool_trim_desc: false,
             tool_minify_schema: false,
             tool_max_desc_chars: 300,
+            tool_stub_mode: "off".to_string(),
+            tool_stub_min_tool_count: 24,
+            tool_stub_min_schema_tokens: 8000,
+            tool_stub_min_per_tool_tokens: 400,
+            tool_stub_allow_translated_backends: false,
             toolout: false,
             dedup_delta: false,
             dedup_delta_min_tokens: 300,
