@@ -52,6 +52,11 @@ pub struct CcrStage {
     pub recall_overhead_tokens: usize,
     /// Whether CLI bash recall (`llmtrim recall <handle> ...`) is permitted.
     pub allow_cli_recall: bool,
+    /// Minimum raw tokens before compacting a first-arrival `assistant` text block (`0` disables).
+    pub assistant_text_tokens: usize,
+    /// Minimum raw tokens before compacting a succeeded first-arrival `Write` `tool_use.input.content`
+    /// (`2×` for `Bash`/`PowerShell` `command`; `0` disables).
+    pub tool_use_tokens: usize,
 }
 
 impl Default for CcrStage {
@@ -64,8 +69,186 @@ impl Default for CcrStage {
             expected_rebuilds: 0.25,
             recall_overhead_tokens: DEFAULT_RECALL_OVERHEAD_TOKENS,
             allow_cli_recall: true,
+            assistant_text_tokens: 1500,
+            tool_use_tokens: 800,
         }
     }
+}
+
+/// First-arrival non-`tool_result` CCR candidate identified from the live tail (shared between
+/// `lib.rs` RecallStore pre-admission and `CcrStage::apply` so both agree 100%).
+#[derive(Debug, Clone)]
+pub(crate) enum ExtraCcrKind {
+    WriteToolUse { path: String },
+    ShellToolUse { tool_name: String },
+    AssistantText,
+    UserText,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExtraCcrCandidate {
+    pub pointer: String,
+    pub turn_index: usize,
+    pub block_index: u32,
+    pub call_id: String,
+    pub kind: ExtraCcrKind,
+}
+
+/// Collect cache-safe first-arrival non-`tool_result` CCR candidates:
+/// - In `messages[last - 1]` (ONLY when `first_arrival_assistant_index` proves warm-memo first
+///   arrival with zero `cache_control` risk): succeeded `Write` `tool_use.input.content`,
+///   succeeded huge `Bash`/`PowerShell` `tool_use.input.command`, and huge `assistant` text.
+/// - In `messages[last]` (`user` text): huge pasted text blocks (never `<system-reminder>`).
+pub(crate) fn first_arrival_extra_ccr_candidates(
+    req: &Request,
+    tool_use_min_tokens: usize,
+    assistant_text_min_tokens: usize,
+    user_text_min_tokens: usize,
+) -> Vec<ExtraCcrCandidate> {
+    let mut out = Vec::new();
+    let Some(messages) = req.raw().get("messages").and_then(Value::as_array) else {
+        return out;
+    };
+
+    if let Some(asst_idx) = crate::cache_zone::first_arrival_assistant_index(req) {
+        let last_idx = messages.len() - 1;
+        // Collect tool_use_ids that SUCCEEDED (`is_error != true`) in `messages[last]`.
+        let mut succeeded_ids: HashSet<&str> = HashSet::new();
+        if let Some(user_blocks) = messages[last_idx].get("content").and_then(Value::as_array) {
+            for b in user_blocks {
+                if b.get("type").and_then(Value::as_str) == Some("tool_result")
+                    && !b.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                    && let Some(id) = b.get("tool_use_id").and_then(Value::as_str)
+                {
+                    succeeded_ids.insert(id);
+                }
+            }
+        }
+
+        match messages[asst_idx].get("content") {
+            Some(Value::String(s)) if assistant_text_min_tokens > 0 => {
+                if !is_already_llmtrim_marker(s) && estimate_tokens(s) >= assistant_text_min_tokens
+                {
+                    out.push(ExtraCcrCandidate {
+                        pointer: format!("/messages/{asst_idx}/content"),
+                        turn_index: asst_idx,
+                        block_index: 0,
+                        call_id: format!("asst_{asst_idx}_0"),
+                        kind: ExtraCcrKind::AssistantText,
+                    });
+                }
+            }
+            Some(Value::Array(blocks)) => {
+                for (bidx, block) in blocks.iter().enumerate() {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") if assistant_text_min_tokens > 0 => {
+                            if let Some(s) = block.get("text").and_then(Value::as_str)
+                                && !is_already_llmtrim_marker(s)
+                                && estimate_tokens(s) >= assistant_text_min_tokens
+                            {
+                                out.push(ExtraCcrCandidate {
+                                    pointer: format!("/messages/{asst_idx}/content/{bidx}/text"),
+                                    turn_index: asst_idx,
+                                    block_index: bidx as u32,
+                                    call_id: format!("asst_{asst_idx}_{bidx}"),
+                                    kind: ExtraCcrKind::AssistantText,
+                                });
+                            }
+                        }
+                        Some("tool_use") if tool_use_min_tokens > 0 => {
+                            let Some(id) = block.get("id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            if !succeeded_ids.contains(id) {
+                                continue;
+                            }
+                            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                            let Some(input) = block.get("input") else {
+                                continue;
+                            };
+                            if matches!(name, "Write" | "write_file" | "create_file") {
+                                if let Some(content) = input.get("content").and_then(Value::as_str)
+                                    && !is_already_llmtrim_marker(content)
+                                    && estimate_tokens(content) >= tool_use_min_tokens
+                                {
+                                    let path = input
+                                        .get("file_path")
+                                        .or_else(|| input.get("path"))
+                                        .or_else(|| input.get("Path"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("file")
+                                        .to_string();
+                                    out.push(ExtraCcrCandidate {
+                                        pointer: format!(
+                                            "/messages/{asst_idx}/content/{bidx}/input/content"
+                                        ),
+                                        turn_index: asst_idx,
+                                        block_index: bidx as u32,
+                                        call_id: id.to_string(),
+                                        kind: ExtraCcrKind::WriteToolUse { path },
+                                    });
+                                }
+                            } else if matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "bash" | "shell" | "powershell" | "pwsh" | "run_command"
+                            ) {
+                                let shell_min = tool_use_min_tokens.saturating_mul(2);
+                                for key in ["command", "CommandLine", "cmd"] {
+                                    if let Some(cmd) = input.get(key).and_then(Value::as_str)
+                                        && !is_already_llmtrim_marker(cmd)
+                                        && estimate_tokens(cmd) >= shell_min
+                                    {
+                                        out.push(ExtraCcrCandidate {
+                                            pointer: format!(
+                                                "/messages/{asst_idx}/content/{bidx}/input/{key}"
+                                            ),
+                                            turn_index: asst_idx,
+                                            block_index: bidx as u32,
+                                            call_id: id.to_string(),
+                                            kind: ExtraCcrKind::ShellToolUse {
+                                                tool_name: name.to_string(),
+                                            },
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if user_text_min_tokens > 0 {
+        for (ptr, turn_idx, block_idx) in crate::cache_zone::first_arrival_user_text_pointers(req) {
+            if let Some(s) = req.get_str(&ptr)
+                && !is_already_llmtrim_marker(s)
+                && !s.contains("<system-reminder>")
+                && !s.contains("<user-prompt-submit-hook>")
+                && estimate_tokens(s) >= user_text_min_tokens
+            {
+                out.push(ExtraCcrCandidate {
+                    pointer: ptr,
+                    turn_index: turn_idx,
+                    block_index: block_idx,
+                    call_id: format!("user_{turn_idx}_{block_idx}"),
+                    kind: ExtraCcrKind::UserText,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn is_already_llmtrim_marker(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    trimmed.starts_with("[llmtrim:dedup]")
+        || trimmed.starts_with("[llmtrim:delta")
+        || trimmed.starts_with("[llmtrim:ccr")
 }
 
 impl Transform for CcrStage {
@@ -91,15 +274,12 @@ impl Transform for CcrStage {
         provider: &dyn Provider,
         _plan: &mut Vec<PlanEntry>,
     ) -> Result<()> {
-        let index = ToolInvocationIndex::from_request(req);
-        if index.results().is_empty() {
-            return Ok(());
-        }
-
         let route_ctx = req.route_context().clone();
         if route_ctx.recall_cap == RecallCapability::CliBash && !self.allow_cli_recall {
             return Ok(());
         }
+
+        let index = ToolInvocationIndex::from_request(req);
 
         // Scope strictly to `LiveTail` tool-result blocks AND NEVER mutate inside an explicit
         // provider `cache_control` frozen prefix (even when `live_tail_start` stops earlier due
@@ -121,10 +301,6 @@ impl Transform for CcrStage {
             None => cache_safe,
         };
 
-        if candidate_ptrs.is_empty() {
-            return Ok(());
-        }
-
         // Halve `trigger_tokens` ONLY for `LiveTail` candidates when context occupancy exceeds
         // `high_occupancy_ratio`.
         let occupancy = context_occupancy(req, provider);
@@ -133,6 +309,17 @@ impl Transform for CcrStage {
         } else {
             self.trigger_tokens
         };
+        let user_text_min = effective_trigger.saturating_mul(2).max(2500);
+        let extra_candidates = first_arrival_extra_ccr_candidates(
+            req,
+            self.tool_use_tokens,
+            self.assistant_text_tokens,
+            user_text_min,
+        );
+
+        if candidate_ptrs.is_empty() && extra_candidates.is_empty() {
+            return Ok(());
+        }
 
         let weights = CostWeights::for_backend(
             route_ctx.backend,
@@ -157,11 +344,7 @@ impl Transform for CcrStage {
             let Some(raw) = req.get_str(&rec.pointer) else {
                 continue;
             };
-            let trimmed = raw.trim_start();
-            if trimmed.starts_with("[llmtrim:dedup]")
-                || trimmed.starts_with("[llmtrim:delta")
-                || trimmed.starts_with("[llmtrim:ccr")
-            {
+            if is_already_llmtrim_marker(raw) {
                 continue;
             }
             let origin = index.origin_class(&rec.pointer, raw, assume_rtk, rtk_max);
@@ -188,6 +371,29 @@ impl Transform for CcrStage {
                 continue;
             }
             mutations.push((rec.pointer.clone(), rec.turn_index, rec.block_index, stub));
+        }
+
+        // First-arrival compaction for succeeded large `tool_use` inputs (`Write`/`Bash`) and
+        // huge `assistant`/`user` text blocks, strictly backed by admitted RecallStore handles.
+        for cand in extra_candidates {
+            let Some(handle) = req.recovery_hint(&cand.pointer) else {
+                continue;
+            };
+            let Some(raw) = req.get_str(&cand.pointer) else {
+                continue;
+            };
+            let raw_tokens = estimate_tokens(raw);
+            let stub = build_extra_ccr_stub(handle, &cand.kind, raw, raw_tokens, route_ctx.recall_cap);
+            let stub_tokens = estimate_tokens(&stub);
+            if !weights.should_evict_ccr(
+                raw_tokens,
+                stub_tokens,
+                self.expected_recall_prob,
+                self.recall_overhead_tokens,
+            ) {
+                continue;
+            }
+            mutations.push((cand.pointer, cand.turn_index, cand.block_index, stub));
         }
 
         for (ptr, turn_idx, block_idx, stub) in mutations {
@@ -300,6 +506,76 @@ fn preview_head(raw: &str, max_lines: usize, max_line_chars: usize) -> String {
         .map(|line| truncate_chars(line, max_line_chars))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn build_extra_ccr_stub(
+    handle: &str,
+    kind: &ExtraCcrKind,
+    raw: &str,
+    raw_tokens: usize,
+    recall_cap: RecallCapability,
+) -> String {
+    let line_count = raw.lines().count();
+    let recall_instruction = match recall_cap {
+        RecallCapability::McpTool | RecallCapability::None => {
+            format!("use llmtrim_recall_query(handle=\"{handle}\")")
+        }
+        RecallCapability::CliBash => {
+            format!("use `llmtrim recall {handle} --lines 1-80|--grep <re>|--query <terms>`")
+        }
+    };
+    match kind {
+        ExtraCcrKind::WriteToolUse { path } => {
+            let safe_path = truncate_chars(&path.replace('`', "'"), TARGET_MAX_CHARS);
+            format!(
+                "[llmtrim:ccr handle={handle} | Write `{safe_path}` succeeded | {line_count} lines (~{raw_tokens} tok written to disk) | Read file or {recall_instruction}]"
+            )
+        }
+        ExtraCcrKind::ShellToolUse { tool_name } => {
+            let head = preview_head(raw, 2, PREVIEW_MAX_LINE_CHARS);
+            if head.is_empty() {
+                format!(
+                    "[llmtrim:ccr handle={handle} | {tool_name} command succeeded | {line_count} lines (~{raw_tokens} tok) | {recall_instruction}]"
+                )
+            } else {
+                format!(
+                    "[llmtrim:ccr handle={handle} | {tool_name} command succeeded | {line_count} lines (~{raw_tokens} tok) | {recall_instruction}]\n{head}"
+                )
+            }
+        }
+        ExtraCcrKind::AssistantText => {
+            let head = take_head_chars(raw, 600);
+            let tail = take_tail_chars(raw, 400);
+            format!(
+                "[llmtrim:ccr handle={handle} | assistant text | {line_count} lines (~{raw_tokens} tok) | {recall_instruction}]\n{head}\n[… middle omitted …]\n{tail}"
+            )
+        }
+        ExtraCcrKind::UserText => {
+            let head = take_head_chars(raw, 800);
+            let tail = take_tail_chars(raw, 600);
+            format!(
+                "[llmtrim:ccr handle={handle} | user text | {line_count} lines (~{raw_tokens} tok) | {recall_instruction}]\n{head}\n[… middle omitted …]\n{tail}"
+            )
+        }
+    }
+}
+
+fn take_head_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].trim_end(),
+        None => s.trim(),
+    }
+}
+
+fn take_tail_chars(s: &str, max_chars: usize) -> &str {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.trim();
+    }
+    match s.char_indices().nth(total - max_chars) {
+        Some((idx, _)) => s[idx..].trim_start(),
+        None => s.trim(),
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -764,5 +1040,103 @@ mod tests {
             new_out.starts_with("[llmtrim:ccr handle=r_new_first_arrival"),
             "first-arrival tool_result at final cache_control boundary must still compact: {new_out}"
         );
+    }
+
+    #[test]
+    fn ccr_compacts_first_arrival_write_tool_use_and_assistant_text_only_when_memo_warm() {
+        let big_write = (0..180)
+            .map(|i| format!("pub fn generated_{i:03}(x: usize) -> usize {{ x + {i} }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let big_asst = (0..220)
+            .map(|i| format!("Detailed architectural analysis paragraph {i:03}: alpha beta gamma delta epsilon."))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let make_body = |is_error: bool| {
+            json!({
+                "model": "claude-opus-5-6",
+                "messages": [
+                    {"role": "user", "content": "implement module"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": big_asst},
+                            {"type": "tool_use", "id": "tw_1", "name": "Write", "input": {"file_path": "src/gen.rs", "content": big_write}}
+                        ]
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "tw_1", "is_error": is_error, "content": "File written", "cache_control": {"type": "ephemeral"}}
+                        ]
+                    }
+                ]
+            })
+        };
+
+        let p = for_kind(ProviderKind::Anthropic);
+
+        // 1. Warm memo (`live_tail_start = Some(1)`) + succeeded Write: both assistant text & Write input compact.
+        let mut warm_req = Request::from_value(ProviderKind::Anthropic, make_body(false));
+        warm_req.set_live_tail_start(Some(1));
+        warm_req.set_route_context(RouteContext {
+            session_id: "s_warm".into(),
+            backend: EffectiveBackend::AnthropicDirect,
+            recall_cap: RecallCapability::McpTool,
+            ..RouteContext::default()
+        });
+        warm_req.set_recovery_hints(BTreeMap::from([
+            ("/messages/1/content/0/text".into(), "r_asst_1".into()),
+            ("/messages/1/content/1/input/content".into(), "r_write_1".into()),
+        ]));
+        CcrStage::default()
+            .apply(&mut warm_req, p.as_ref(), &mut Vec::new())
+            .unwrap();
+
+        let asst_out = warm_req.get_str("/messages/1/content/0/text").unwrap();
+        assert!(asst_out.starts_with("[llmtrim:ccr handle=r_asst_1 | assistant text"));
+        assert!(asst_out.contains("[… middle omitted …]"));
+        let write_out = warm_req.get_str("/messages/1/content/1/input/content").unwrap();
+        assert!(write_out.starts_with("[llmtrim:ccr handle=r_write_1 | Write `src/gen.rs` succeeded"));
+
+        // 2. Failed Write (`is_error: true`): Write payload must stay verbatim for debugging.
+        let mut err_req = Request::from_value(ProviderKind::Anthropic, make_body(true));
+        err_req.set_live_tail_start(Some(1));
+        err_req.set_route_context(RouteContext {
+            session_id: "s_err".into(),
+            backend: EffectiveBackend::AnthropicDirect,
+            recall_cap: RecallCapability::McpTool,
+            ..RouteContext::default()
+        });
+        err_req.set_recovery_hints(BTreeMap::from([
+            ("/messages/1/content/1/input/content".into(), "r_write_err".into()),
+        ]));
+        CcrStage::default()
+            .apply(&mut err_req, p.as_ref(), &mut Vec::new())
+            .unwrap();
+        assert_eq!(
+            err_req.get_str("/messages/1/content/1/input/content").unwrap(),
+            big_write,
+            "failed Write tool_use input must never be evicted"
+        );
+
+        // 3. Cold memo (`live_tail_start = None`): messages[last-1] stays untouched (zero cold-restart bust risk).
+        let mut cold_req = Request::from_value(ProviderKind::Anthropic, make_body(false));
+        cold_req.set_route_context(RouteContext {
+            session_id: "s_cold".into(),
+            backend: EffectiveBackend::AnthropicDirect,
+            recall_cap: RecallCapability::McpTool,
+            ..RouteContext::default()
+        });
+        cold_req.set_recovery_hints(BTreeMap::from([
+            ("/messages/1/content/0/text".into(), "r_cold_asst".into()),
+            ("/messages/1/content/1/input/content".into(), "r_cold_write".into()),
+        ]));
+        CcrStage::default()
+            .apply(&mut cold_req, p.as_ref(), &mut Vec::new())
+            .unwrap();
+        assert_eq!(cold_req.get_str("/messages/1/content/0/text").unwrap(), big_asst);
+        assert_eq!(cold_req.get_str("/messages/1/content/1/input/content").unwrap(), big_write);
     }
 }

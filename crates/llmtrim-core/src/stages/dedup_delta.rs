@@ -172,12 +172,17 @@ impl Transform for DedupDeltaStage {
                 }
             }
 
+            // Peel trailing volatile `<system-reminder>...</system-reminder>` blocks ONLY for
+            // hashing/diffing so Claude Code reminders that vary across turns never defeat exact
+            // dedup or clean diffs, while preserving the current turn's reminder verbatim.
+            let (curr_body, curr_reminder) = split_system_reminder(curr_raw);
+
             // Normalize optional line-number prefixes (`  42→code` / `  42\tcode`) for FileRead.
             let is_file_read = matches!(target_key, TargetKey::FileRead { .. });
             let curr_norm = if is_file_read {
-                strip_line_numbers(curr_raw)
+                strip_line_numbers(curr_body)
             } else {
-                NormalizedText::unchanged(curr_raw)
+                NormalizedText::unchanged(curr_body)
             };
             let curr_hash = stable_hash64(curr_norm.text.as_bytes());
             let curr_len = curr_norm.text.len();
@@ -201,10 +206,14 @@ impl Transform for DedupDeltaStage {
                     TargetKey::FileRead { canonical_path, .. } => canonical_path.as_str(),
                     TargetKey::IdempotentTool { tool_name, .. } => tool_name.as_str(),
                 };
-                let replacement = format!(
+                let mut replacement = format!(
                     "[llmtrim:dedup] Unchanged since earlier {} of `{}` in current context (tool_use_id={}, {} lines, hash={:016x}).",
                     inv.tool_name, target_label, anc_id, curr_norm.line_count, curr_hash
                 );
+                if let Some(rem) = curr_reminder {
+                    replacement.push('\n');
+                    replacement.push_str(rem);
+                }
                 if estimate_tokens(&replacement) < estimate_tokens(curr_raw) {
                     mutated_indices.insert(idx);
                     mutations.push((
@@ -259,7 +268,8 @@ impl Transform for DedupDeltaStage {
                 continue;
             };
 
-            let base_norm = strip_line_numbers(base_raw);
+            let (base_body, _) = split_system_reminder(base_raw);
+            let base_norm = strip_line_numbers(base_body);
             let diff_body = TextDiff::from_lines(&base_norm.text, &curr_norm.text)
                 .unified_diff()
                 .context_radius(self.context_lines)
@@ -273,10 +283,16 @@ impl Transform for DedupDeltaStage {
                 .recovery_hint(&rec.pointer)
                 .map(|h| format!(" | recall={h}"))
                 .unwrap_or_default();
-            let candidate_out = format!(
+            let mut candidate_out = format!(
                 "[llmtrim:delta vs tool_use_id={anc_id} `{canonical_path}` | {}->{} lines{recall_suffix}]\nUnchanged lines omitted; unified diff (post-edit +line numbers authoritative; re-Read file if full verbatim text is needed for Edit):\n{diff_body}",
                 base_norm.line_count, curr_norm.line_count
             );
+            if let Some(rem) = curr_reminder {
+                if !candidate_out.ends_with('\n') {
+                    candidate_out.push('\n');
+                }
+                candidate_out.push_str(rem);
+            }
 
             let delta_tokens = estimate_tokens(&candidate_out);
             if (delta_tokens as f32) < (raw_tokens as f32 * self.max_diff_token_ratio) {
@@ -382,6 +398,26 @@ fn strip_single_line_number(line: &str) -> Option<&str> {
     }
 }
 
+/// Peel trailing `<system-reminder>...</system-reminder>` block(s) from a tool result so
+/// volatile reminder text appended by Claude Code never breaks exact-match dedup or clean diffs,
+/// while returning the reminder slice intact for verbatim re-attachment.
+fn split_system_reminder(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim_end();
+    if !trimmed.ends_with("</system-reminder>") {
+        return (raw, None);
+    }
+    let Some(start) = raw.find("<system-reminder>") else {
+        return (raw, None);
+    };
+    let body = raw[..start].trim_end_matches(['\r', '\n']);
+    let reminder = &raw[start..];
+    if body.is_empty() {
+        (raw, None)
+    } else {
+        (body, Some(reminder))
+    }
+}
+
 fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
@@ -465,10 +501,11 @@ fn find_exact_ancestor<'a>(
         let Some(raw) = raw_texts[idx].as_deref() else {
             continue;
         };
+        let (body, _) = split_system_reminder(raw);
         let norm = if is_file_read {
-            strip_line_numbers(raw)
+            strip_line_numbers(body)
         } else {
-            NormalizedText::unchanged(raw)
+            NormalizedText::unchanged(body)
         };
         if norm.text.len() == curr_len && stable_hash64(norm.text.as_bytes()) == curr_hash {
             return Some((r, idx));
@@ -694,6 +731,51 @@ mod tests {
         assert!(
             out.starts_with("[llmtrim:dedup]"),
             "identical repeat slice at turn 4 must dedup against verbatim turn 2 even with stale live_tail_start: {out}"
+        );
+    }
+
+    #[test]
+    fn dedup_delta_ignores_volatile_system_reminder_while_preserving_live_reminder() {
+        let file_body = numbered_file(
+            &(1..=120)
+                .map(|i| format!("pub fn sym_{i:03}() -> usize {{ {i} }}"))
+                .collect::<Vec<_>>(),
+        );
+        let read1 = format!(
+            "{file_body}\n<system-reminder>\nOld reminder turn 1.\n</system-reminder>"
+        );
+        let read2 = format!(
+            "{file_body}\n<system-reminder>\nFresh reminder turn 4: important note.\n</system-reminder>"
+        );
+        let body = json!({
+            "model": "claude-opus-5-6",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_r1", "name": "Read", "input": {"file_path": "src/m.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_r1", "content": read1}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_r2", "name": "Read", "input": {"file_path": "src/m.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_r2", "content": read2, "cache_control": {"type": "ephemeral"}}
+                ]}
+            ]
+        });
+        let mut req = Request::from_value(ProviderKind::Anthropic, body);
+        req.set_live_tail_start(Some(2));
+        let p = for_kind(ProviderKind::Anthropic);
+        DedupDeltaStage::default()
+            .apply(&mut req, p.as_ref(), &mut Vec::new())
+            .unwrap();
+
+        let out = req.get_str("/messages/3/content/0/content").unwrap();
+        assert!(out.starts_with("[llmtrim:dedup]"), "must dedup despite differing reminder: {out}");
+        assert!(
+            out.contains("<system-reminder>\nFresh reminder turn 4: important note.\n</system-reminder>"),
+            "must preserve live system-reminder verbatim: {out}"
         );
     }
 }

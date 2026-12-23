@@ -6754,6 +6754,21 @@ mod imp {
         if let Some(max_tok) = runtime_cfg.rtk_passthrough_max_tokens {
             loaded_config.rtk_passthrough_max_tokens = max_tok;
         }
+        if let Some(trig) = runtime_cfg.ccr_trigger_tokens {
+            loaded_config.ccr_trigger_tokens = trig;
+        }
+        if let Some(horizon) = runtime_cfg.cost_gate_horizon_turns {
+            loaded_config.cost_gate_horizon_turns = horizon;
+        }
+        if let Some(overhead) = runtime_cfg.ccr_recall_overhead_tokens {
+            loaded_config.ccr_recall_overhead_tokens = overhead;
+        }
+        if let Some(asst_tok) = runtime_cfg.ccr_assistant_text_tokens {
+            loaded_config.ccr_assistant_text_tokens = asst_tok;
+        }
+        if let Some(tu_tok) = runtime_cfg.ccr_tool_use_tokens {
+            loaded_config.ccr_tool_use_tokens = tu_tok;
+        }
         let loaded_config = Arc::new(loaded_config);
         let enable_recall = runtime_cfg.first_arrival_recall
             || loaded_config.ccr
