@@ -67,7 +67,7 @@ mod plaintext;
 pub(crate) mod signals;
 mod template;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use serde_json::Value;
@@ -232,9 +232,17 @@ impl Transform for ToolOutputStage {
         let query: HashSet<String> = provider
             .content_text_pointers(req)
             .into_iter()
-            .filter_map(|p| req.get_str(&p).map(normalize::normalize))
-            .filter(|(text, _)| text.lines().count() < self.min_lines)
-            .flat_map(|(text, _)| lex_words(&text))
+            .filter_map(|p| {
+                let text = req.get_str(&p)?;
+                // Cheap line-count prefilter on the borrowed text avoids cloning and
+                // normalizing megabyte conversation segments that will be discarded anyway.
+                if text.lines().count() >= self.min_lines {
+                    return None;
+                }
+                let (normalized, _) = normalize::normalize(text);
+                Some(lex_words(&normalized))
+            })
+            .flatten()
             .collect();
 
         for pointer in first_arrival {
@@ -286,16 +294,39 @@ impl Transform for ToolOutputStage {
         // Masking is provider-neutral and language-free; a masked false match merely
         // ships one output uncompressed.
         let repeats: HashSet<String> = {
-            let candidates: HashSet<&str> = pointers.iter().map(String::as_str).collect();
-            let mut earlier: HashSet<u64> = HashSet::new();
+            // Only candidates that will actually reach the windowing branch can be
+            // repeat-passthrough hits. Fingerprinting every historical content segment on
+            // every turn was needlessly expensive (the template pass is regex-heavy); skip
+            // it entirely when there are no eligible candidates, and prefilter earlier
+            // segments by line count (a fingerprint invariant) before running `fingerprint`.
+            let candidate_lines: HashSet<usize> = pointers
+                .iter()
+                .zip(&texts)
+                .filter(|(p, _)| !exempt.contains(p.as_str()))
+                .filter_map(|(_, t)| {
+                    t.as_ref()
+                        .map(|(text, _)| text.lines().count())
+                        .filter(|&n| n >= self.min_lines)
+                })
+                .collect();
             let mut repeats = HashSet::new();
-            for p in provider.content_text_pointers(req) {
-                let Some(t) = req.get_str(&p) else { continue };
-                let fp = template::fingerprint(t);
-                if candidates.contains(p.as_str()) && earlier.contains(&fp) {
-                    repeats.insert(p);
-                } else {
-                    earlier.insert(fp);
+            if !candidate_lines.is_empty() {
+                let candidates: HashSet<&str> =
+                    pointers.iter().map(String::as_str).collect();
+                let mut earlier: HashMap<usize, HashSet<u64>> = HashMap::new();
+                for p in provider.content_text_pointers(req) {
+                    let Some(t) = req.get_str(&p) else { continue };
+                    let lc = t.lines().count();
+                    if !candidate_lines.contains(&lc) {
+                        continue;
+                    }
+                    let fp = template::fingerprint(t);
+                    let bucket = earlier.entry(lc).or_default();
+                    if candidates.contains(p.as_str()) && bucket.contains(&fp) {
+                        repeats.insert(p);
+                    } else {
+                        bucket.insert(fp);
+                    }
                 }
             }
             repeats

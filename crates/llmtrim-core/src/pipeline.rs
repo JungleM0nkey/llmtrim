@@ -12,14 +12,6 @@ use crate::provider::Provider;
 use crate::quality_gate::{self, COVERAGE_THRESHOLD};
 use crate::tokenizer::{TokenCounter, Tokens};
 
-/// True if the stage left the `/tools` subtree byte-identical to `snapshot`, so the cached
-/// tools count is still valid and the array need not be re-serialized + re-tokenized (P1).
-/// Compares the actual subtree (not the stage's declared [`Scope`], which only promises
-/// "content text unchanged", not "only `/tools` mutated").
-fn tools_unchanged(req: &Request, snapshot: &Request) -> bool {
-    req.raw().get("tools") == snapshot.raw().get("tools")
-}
-
 /// Stage names that drop/window query-relevant *content* and are therefore subject to
 /// the quality gate as well as the token gate. The token gate can't tell these apart
 /// from a beneficial cut — both reduce tokens — so coverage decides if the cut hurt.
@@ -157,24 +149,21 @@ pub fn run_gated(
     for stage in stages {
         let scope = stage.scope();
         let before = content + tools;
-        let snapshot = req.clone();
+        req.begin_tx();
         let plan_mark = plan.len();
         let timer = profile.then(std::time::Instant::now);
 
         let (applied, after, note) = match stage.apply(req, provider, &mut plan) {
             Err(e) => {
-                *req = snapshot;
+                req.rollback_tx();
                 plan.truncate(plan_mark);
                 (false, before, Some(format!("error: {e}")))
             }
             Ok(()) => {
                 // Re-count only the part this stage can change; keep the rest cached.
-                // A stage that left the request byte-identical can't have changed any
-                // count, so skip the (BPE-expensive) re-tokenization — a structural
-                // `Value` compare is ~an order of magnitude cheaper than tokenizing, and
-                // most stages no-op on any given request shape (the `aggressive` preset
-                // runs every stage; the non-matching ones revert).
-                let (new_content, new_tools) = if req.raw() == snapshot.raw() {
+                // Stages that only use `Request::set` avoid full-request clones and deep tree
+                // comparisons entirely via `Request`'s transactional undo log.
+                let (new_content, new_tools) = if !req.tx_mutated() {
                     (content, tools)
                 } else {
                     let new_content = match scope {
@@ -183,13 +172,7 @@ pub fn run_gated(
                             count_content_cached(req, provider, counter, &mut seg_cache)
                         }
                     };
-                    // Tools count is re-serialized + re-tokenized only when the `/tools`
-                    // subtree actually changed (P1): a stage that rewrites only content keeps
-                    // the cached tools count instead of paying a full tools BPE pass. Verified
-                    // against the actual subtree regardless of the stage's declared scope —
-                    // `Scope` only promises "content text unchanged", not "only /tools moved"
-                    // (CacheStage declares `Tools` yet writes into `/system` and `/messages`).
-                    let new_tools = if tools_unchanged(req, &snapshot) {
+                    let new_tools = if req.tx_tools_unchanged() {
                         tools
                     } else {
                         count_tools(req, counter)
@@ -199,7 +182,7 @@ pub fn run_gated(
                 let after = new_content + new_tools;
                 if stage.gate_kind() == GateKind::InputTokens && after >= before {
                     // No net token win: revert (never block the user); counts unchanged.
-                    *req = snapshot;
+                    req.rollback_tx();
                     plan.truncate(plan_mark);
                     (false, before, Some("no token reduction".to_string()))
                 } else if quality_gate
@@ -208,24 +191,16 @@ pub fn run_gated(
                     && scope != Scope::Tools
                     && (stage.quality_gated() || quality_gated_by_name(stage.name()))
                     && {
-                        // Coverage of query-relevant source content surviving this cut. The
-                        // token gate already accepted (it saved tokens); the question now is
-                        // whether it saved them by deleting the answer. Source = pre-stage
-                        // *context*, compressed = post-stage *context* (the question itself is
-                        // excluded — it is pinned and always survives, so it must not satisfy
-                        // its own coverage). Only computed for the handful of lossy content
-                        // stages, and only when there is a distinct question to protect
-                        // (`!query.is_empty()` — a monolithic prompt or a log dump has none,
-                        // and blanket coverage would wrongly revert the pruning such a stage
-                        // exists to do).
-                        let source = quality_gate::context_text(&snapshot, provider);
                         let compressed = quality_gate::context_text(req, provider);
+                        let source = req.with_tx_pre_stage(|pre| {
+                            quality_gate::context_text(pre, provider)
+                        });
                         quality_gate::coverage(&source, &compressed, &query) < COVERAGE_THRESHOLD
                     }
                 {
                     // The cut saved tokens but dropped too much query-relevant content:
                     // revert exactly like a token-gate failure (counts unchanged).
-                    *req = snapshot;
+                    req.rollback_tx();
                     plan.truncate(plan_mark);
                     (
                         false,
@@ -233,6 +208,7 @@ pub fn run_gated(
                         Some("quality-gate reverted: coverage below threshold".to_string()),
                     )
                 } else {
+                    req.commit_tx();
                     content = new_content;
                     tools = new_tools;
                     (true, after, None)

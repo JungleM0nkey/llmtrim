@@ -89,10 +89,10 @@ use serde_json::Value;
 
 use crate::session::BlockProvenance;
 
-/// Default capacity (number of memoized message-prefix entries). One agent conversation of
-/// `n` turns contributes ~`n` entries; a few thousand covers many concurrent conversations
-/// while staying well under a megabyte of small JSON fragments. Generation-evicted at 2×.
-pub const DEFAULT_CAPACITY: usize = 4096;
+/// Default capacity (number of memoized message-prefix entries). Sized for 100+ concurrent
+/// long agent sessions (~300 turns each) so active sessions never suffer mid-conversation
+/// generation rollovers that drop frozen prefixes and bust upstream prompt caches.
+pub const DEFAULT_CAPACITY: usize = 32_768;
 
 /// A 128-bit fingerprint of an original message prefix. Two independent 64-bit `SipHash`
 /// passes (the std default hasher, fixed-keyed so it is deterministic across calls within a
@@ -133,6 +133,66 @@ impl PrefixHasher {
         msg_bytes.hash(&mut self.lo);
         (msg_bytes.len() as u64).hash(&mut self.hi);
         msg_bytes.hash(&mut self.hi);
+        PrefixHash(self.lo.finish(), self.hi.finish())
+    }
+
+    /// Zero-allocation streaming hash of a JSON value, skipping client-ephemeral
+    /// `"cache_control"` keys at any nesting depth. Equivalent in collision resistance and
+    /// cache_control invariance to hashing `serde_json::to_vec(&strip_ephemeral_fields(v))`,
+    /// without deep-cloning or serializing megabyte conversation arrays on every turn.
+    fn push_value(&mut self, v: &Value) -> PrefixHash {
+        fn feed(h: &mut std::collections::hash_map::DefaultHasher, v: &Value) {
+            match v {
+                Value::Null => 0u8.hash(h),
+                Value::Bool(b) => {
+                    1u8.hash(h);
+                    b.hash(h);
+                }
+                Value::Number(n) => {
+                    2u8.hash(h);
+                    if let Some(u) = n.as_u64() {
+                        0u8.hash(h);
+                        u.hash(h);
+                    } else if let Some(i) = n.as_i64() {
+                        1u8.hash(h);
+                        i.hash(h);
+                    } else if let Some(f) = n.as_f64() {
+                        2u8.hash(h);
+                        f.to_bits().hash(h);
+                    }
+                }
+                Value::String(s) => {
+                    3u8.hash(h);
+                    (s.len() as u64).hash(h);
+                    s.as_bytes().hash(h);
+                }
+                Value::Array(arr) => {
+                    4u8.hash(h);
+                    (arr.len() as u64).hash(h);
+                    for item in arr {
+                        feed(h, item);
+                    }
+                }
+                Value::Object(map) => {
+                    5u8.hash(h);
+                    let mut count = 0u64;
+                    for (k, val) in map {
+                        if k == "cache_control" {
+                            continue;
+                        }
+                        count += 1;
+                        (k.len() as u64).hash(h);
+                        k.as_bytes().hash(h);
+                        feed(h, val);
+                    }
+                    count.hash(h);
+                }
+            }
+        }
+        0xFFu8.hash(&mut self.lo);
+        feed(&mut self.lo, v);
+        0xFFu8.hash(&mut self.hi);
+        feed(&mut self.hi, v);
         PrefixHash(self.lo.finish(), self.hi.finish())
     }
 }
@@ -228,6 +288,21 @@ impl Memo {
         self.get_entry(key).map(|e| e.value)
     }
 
+    /// Metadata-only lookup for `inspect_prefix`: avoids deep-cloning the stored message
+    /// `Value` when the caller only needs provenance and emitted recall handles.
+    fn get_meta(&self, key: PrefixHash) -> Option<(BTreeMap<u32, BlockProvenance>, Vec<String>)> {
+        let mut store = self.inner.lock().ok()?;
+        if let Some(v) = store.live.get(&key) {
+            return Some((v.provenance.clone(), v.emitted_handles.clone()));
+        }
+        if let Some(v) = store.prev.get(&key).cloned() {
+            let meta = (v.provenance.clone(), v.emitted_handles.clone());
+            store.live.insert(key, v);
+            return Some(meta);
+        }
+        None
+    }
+
     /// Record a prefix fingerprint → its compressed conversation item. **First write wins:**
     /// once a prefix has been forwarded, later turns must not overwrite it with a divergent
     /// compression (e.g. when a freeze was discarded by the token gate and a fresh body was
@@ -278,23 +353,6 @@ impl Memo {
     }
 }
 
-/// Canonical bytes of one original message, for hashing. `serde_json` serializes object keys in
-/// insertion order and reproduces the parsed value faithfully, and both the original and the
-/// next turn's prefix come from the *same* client serializing the *same* retained history — so
-/// byte-for-byte stability across turns holds without a canonicalizer. (A mismatch only costs a
-/// cache miss → fallback, never correctness.)
-///
-/// **Ephemeral fields stripped.** Claude Code (and similar clients) attach `cache_control`
-/// markers to the *newest* tool_result / message boundary and move them every turn. Hashing
-/// those markers would break the original-prefix chain exactly at the multi-`tool_result`
-/// user message that first-arrival toolout just shaped — so the memo would miss, re-emit the
-/// full historical toolouts, and bust the provider prefix cache mid-session. Stripping
-/// `cache_control` before hashing keeps identity on semantic history only; a real content
-/// edit still invalidates from that point.
-fn message_bytes(msg: &Value) -> Vec<u8> {
-    serde_json::to_vec(&strip_ephemeral_fields(msg)).unwrap_or_default()
-}
-
 /// Drop client-ephemeral fields that move across turns without changing conversation meaning.
 /// Currently only `cache_control` (Anthropic prompt-cache breakpoints). Recursive so markers
 /// nested under `content[]` blocks are removed too.
@@ -325,35 +383,44 @@ fn strip_ephemeral_fields(v: &Value) -> Value {
 /// `current` is walked by key/index against `stored`. If compression changed array length or
 /// object shape under a frozen item, a marker on a path that no longer exists is dropped.
 fn replay_with_current_ephemeral_fields(stored: &Value, current: &Value) -> Value {
-    fn copy_ephemeral_fields(current: &Value, replayed: &mut Value) {
-        match (current, replayed) {
-            (Value::Object(current_map), Value::Object(replayed_map)) => {
-                if let Some(cache_control) = current_map.get("cache_control") {
-                    replayed_map.insert("cache_control".into(), cache_control.clone());
+    match stored {
+        Value::Object(stored_map) => {
+            let current_map = current.as_object();
+            let mut out = serde_json::Map::with_capacity(stored_map.len() + 1);
+            for (key, val) in stored_map {
+                if key == "cache_control" {
+                    continue;
                 }
-                for (key, current_value) in current_map {
-                    if key == "cache_control" {
-                        continue;
+                let merged = match current_map.and_then(|m| m.get(key)) {
+                    Some(child_current) => {
+                        replay_with_current_ephemeral_fields(val, child_current)
                     }
-                    if let Some(replayed_value) = replayed_map.get_mut(key) {
-                        copy_ephemeral_fields(current_value, replayed_value);
-                    }
-                }
+                    None => strip_ephemeral_fields(val),
+                };
+                out.insert(key.clone(), merged);
             }
-            (Value::Array(current_values), Value::Array(replayed_values)) => {
-                for (current_value, replayed_value) in
-                    current_values.iter().zip(replayed_values.iter_mut())
-                {
-                    copy_ephemeral_fields(current_value, replayed_value);
-                }
+            if let Some(cache_control) = current_map.and_then(|m| m.get("cache_control")) {
+                out.insert("cache_control".into(), cache_control.clone());
             }
-            _ => {}
+            Value::Object(out)
         }
+        Value::Array(stored_arr) => {
+            let current_arr = current.as_array();
+            Value::Array(
+                stored_arr
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, val)| match current_arr.and_then(|a| a.get(idx)) {
+                        Some(child_current) => {
+                            replay_with_current_ephemeral_fields(val, child_current)
+                        }
+                        None => strip_ephemeral_fields(val),
+                    })
+                    .collect(),
+            )
+        }
+        other => other.clone(),
     }
-
-    let mut replayed = strip_ephemeral_fields(stored);
-    copy_ephemeral_fields(current, &mut replayed);
-    replayed
 }
 
 /// The conversation array (`messages` / `input` / `contents`) and the key under which it lives,
@@ -374,8 +441,8 @@ fn conversation(req: &Value) -> Option<(&'static str, &Vec<Value>)> {
 /// `function_call_output.output` / `function_call.arguments` freeze the same way chat
 /// `message.content` does; a `content`-only memo silently dropped the OMP/Grok agent path.
 struct PrefixPlan<'a> {
-    /// `(original_index, prefix_hash, compressed_item)` for every conversation message.
-    entries: Vec<(usize, PrefixHash, Value)>,
+    /// `(original_index, prefix_hash)` for every conversation message.
+    entries: Vec<(usize, PrefixHash)>,
     /// Index offset from original messages to compressed-output messages: `1` when a leading
     /// `system` message was injected (so original `k` lives at compressed `k + 1`), else `0`.
     offset: usize,
@@ -398,10 +465,10 @@ struct PrefixPlan<'a> {
 fn extract_recall_handles(v: &Value) -> Vec<String> {
     fn scan_str(s: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
         let bytes = s.as_bytes();
-        let mut i = 0;
-        while i + 45 <= bytes.len() {
-            if bytes[i] == b'r'
-                && bytes[i + 1] == b'_'
+        let mut search = 0usize;
+        while let Some(rel) = s.get(search..).and_then(|rest| rest.find("r_")) {
+            let i = search + rel;
+            if i + 45 <= bytes.len()
                 && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
             {
                 let cand = &bytes[i + 2..i + 45];
@@ -418,11 +485,11 @@ fn extract_recall_handles(v: &Value) -> Vec<String> {
                     if seen.insert(handle.to_string()) {
                         out.push(handle.to_string());
                     }
-                    i += 45;
+                    search = i + 45;
                     continue;
                 }
             }
-            i += 1;
+            search = i + 1;
         }
     }
 
@@ -505,7 +572,7 @@ fn tools_hash_key(salt: &[u8], original: &Value) -> Option<PrefixHash> {
     let tools = original.get("tools")?;
     let mut h = PrefixHasher::new(salt);
     h.push(b"tools|");
-    Some(h.push(&message_bytes(tools)))
+    Some(h.push_value(tools))
 }
 
 /// Inspect the longest already-memoized prefix of `original` BEFORE running compression stages.
@@ -524,15 +591,15 @@ pub fn inspect_prefix(memo: &Memo, salt: &[u8], original: &Value) -> PrefixInspe
     let mut inspection = PrefixInspection::default();
     let mut seen_handles = HashSet::new();
     for (idx, orig) in orig_msgs.iter().enumerate() {
-        let h = hasher.push(&message_bytes(orig));
-        let Some(entry) = memo.get_entry(h) else {
+        let h = hasher.push_value(orig);
+        let Some((provenance, handles)) = memo.get_meta(h) else {
             break;
         };
         inspection.live_tail_start = idx + 1;
-        for (block_idx, prov) in entry.provenance {
+        for (block_idx, prov) in provenance {
             inspection.provenance.insert((idx, block_idx), prov);
         }
-        for handle in entry.emitted_handles {
+        for handle in handles {
             if seen_handles.insert(handle.clone()) {
                 inspection.emitted_handles.push(handle);
             }
@@ -572,15 +639,14 @@ fn plan<'a>(salt: &[u8], original: &'a Value, compressed: &Value) -> Option<Pref
 
     let mut hasher = PrefixHasher::new(salt);
     let mut entries = Vec::with_capacity(orig_msgs.len());
-    for orig in orig_msgs.iter() {
-        let i = entries.len();
-        let h = hasher.push(&message_bytes(orig));
+    for (idx, orig) in orig_msgs.iter().enumerate() {
+        let h = hasher.push_value(orig);
         // Whole compressed item at the aligned slot (not just `content`). Chat messages put
         // text under `content`; OpenAI Responses agent turns put tool results under `output`
-        // and call args under `arguments` — freezing only `content` left those items out of
+        // and call args under `arguments` - freezing only `content` left those items out of
         // the memo and re-broke the provider cache on every subsequent turn.
-        if let Some(item) = comp_msgs.get(i + offset) {
-            entries.push((i, h, item.clone()));
+        if comp_msgs.get(idx + offset).is_some() {
+            entries.push((idx, h));
         } else {
             // A hole would break the contiguous-prefix invariant; stop so we never reuse past it.
             break;
@@ -592,7 +658,7 @@ fn plan<'a>(salt: &[u8], original: &'a Value, compressed: &Value) -> Option<Pref
     let envelope_key = orig_msgs.first().map(|first| {
         let mut eh = PrefixHasher::new(salt);
         eh.push(b"envelope|");
-        eh.push(&message_bytes(first))
+        eh.push_value(first)
     });
     let tools_key = tools_hash_key(salt, original);
     Some(PrefixPlan {
@@ -633,7 +699,7 @@ pub fn replay(memo: &Memo, salt: &[u8], original: &Value, compressed: &mut Value
         return 0;
     };
     let mut reused: Vec<(usize, Value)> = Vec::new();
-    for (idx, h, _) in &plan.entries {
+    for (idx, h) in &plan.entries {
         match memo.get(*h) {
             Some(stored) => reused.push((*idx, stored)),
             None => break,
@@ -708,15 +774,16 @@ pub fn record_with_provenance(
     let Some(plan) = plan(salt, original, forwarded) else {
         return;
     };
-    for (idx, h, fresh_item) in plan.entries {
+    let forwarded_msgs = forwarded.get(plan.key).and_then(Value::as_array);
+    for (idx, h) in plan.entries {
         // Prefer the post-selection item (may differ from the pre-gate compress when a
-        // caller swaps bodies). Fall back to the planned item if the slot vanished.
-        let to_store = forwarded
-            .get(plan.key)
-            .and_then(Value::as_array)
+        // caller swaps bodies). Skip if the slot vanished.
+        let Some(to_store) = forwarded_msgs
             .and_then(|a| a.get(idx + plan.offset))
             .cloned()
-            .unwrap_or(fresh_item);
+        else {
+            continue;
+        };
         let msg_prov: BTreeMap<u32, BlockProvenance> = provenance
             .range((idx, 0)..=(idx, u32::MAX))
             .map(|(&(_, b), &p)| (b, p))

@@ -262,6 +262,21 @@ pub fn model_is_reasoning_capable(model_id: &str) -> bool {
     capability::model_is_reasoning_capable(model_id)
 }
 
+/// Zero-clone structural routing over an already-parsed request JSON [`Value`].
+/// Fast-paths agent requests (`tools[]` non-empty) in O(1) without cloning the request body.
+pub fn route_value(raw: &Value, kind: ProviderKind) -> &'static str {
+    if raw
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return "agent";
+    }
+    let req = Request::from_value(kind, raw.clone());
+    let adapter = provider::for_kind(kind);
+    route(&req, adapter.as_ref())
+}
+
 /// Pick the workload preset for a request from its structure alone (no model): tool
 /// calls → `agent`; fenced code → `code`; a long context segment alongside a question
 /// (≥2 messages) → `rag` (sentence pruning, not blanket-`aggressive`, which misfires on
@@ -453,6 +468,31 @@ pub fn compress_with_session(
     session: &mut dyn session::SessionLookup,
 ) -> Result<StatefulCompressResult> {
     let value: Value = serde_json::from_str(input).context("request body is not valid JSON")?;
+    compress_with_session_value(
+        value,
+        provider,
+        config,
+        model_override,
+        live_tail_start,
+        prior_provenance,
+        toolout_passthrough,
+        session,
+    )
+}
+
+/// Zero-reparse variant of [`compress_with_session`] accepting an already-parsed JSON [`Value`].
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn compress_with_session_value(
+    value: Value,
+    provider: Option<ProviderKind>,
+    config: &config::DenseConfig,
+    model_override: Option<&str>,
+    live_tail_start: Option<usize>,
+    prior_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
+    toolout_passthrough: Vec<String>,
+    session: &mut dyn session::SessionLookup,
+) -> Result<StatefulCompressResult> {
     let kind = match provider {
         Some(k) => k,
         None => provider::detect(&value).context(
@@ -486,12 +526,21 @@ pub fn compress_with_session(
     // capability admits handles (e.g. `CliBash` may back `ToolOutputStage` first-arrival
     // recall even when `ccr_allow_cli_recall == false`, while `CcrStage` enforces
     // `allow_cli_recall` independently). Read-only subagents (`RecallCapability::None`)
-    // receive zero handles.
+    // receive zero handles. Intersect with `cache_safe` so already-frozen historical turns
+    // never waste RecallStore RAM.
     let can_recall = !matches!(
         session.route_context().recall_cap,
         session::RecallCapability::None
     );
     if can_recall {
+        let mut cache_safe: std::collections::HashSet<String> =
+            cache_zone::compressible_pointers(&req, adapter.as_ref())
+                .into_iter()
+                .collect();
+        cache_safe.extend(cache_zone::first_arrival_tool_result_pointers(
+            &req,
+            adapter.as_ref(),
+        ));
         let idx = ir::ToolInvocationIndex::from_request(&req);
         let session_id = session.route_context().session_id.clone();
         let min_tok = config
@@ -500,6 +549,9 @@ pub fn compress_with_session(
             .max(64);
         let mut hints = BTreeMap::new();
         for rec in idx.results() {
+            if !cache_safe.contains(&rec.pointer) {
+                continue;
+            }
             if let Some(start) = live_tail_start
                 && rec.turn_index < start
             {
