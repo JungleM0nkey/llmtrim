@@ -48,6 +48,22 @@ impl FromStr for ProviderKind {
     }
 }
 
+/// Lightweight transactional undo log for [`Request`] during gated stage execution.
+///
+/// Most content stages only mutate a handful of strings via [`Request::set`]; recording
+/// `(pointer, old_value)` lets the pipeline roll back or detect no-op stages in O(mutated blocks)
+/// with zero full-request `serde_json::Value` clones. Only stages that call [`Request::raw_mut`]
+/// lazily fall back to a full `Value` backup.
+#[derive(Debug, Clone)]
+struct RequestTx {
+    undo: Vec<(String, Value)>,
+    full_backup: Option<Value>,
+    block_provenance_backup: BTreeMap<(usize, u32), BlockProvenance>,
+    dedup_exempt_backup: HashSet<String>,
+    touched_raw_mut: bool,
+    touched_tools: bool,
+}
+
 /// A provider request body. `raw` is the source of truth for serialization.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -78,6 +94,8 @@ pub struct Request {
     /// Optional precomputed context occupancy (`estimated_total_tokens / context_window`).
     /// Never serialized.
     context_occupancy: Option<f32>,
+    /// Active pipeline stage transaction, if any. Never serialized.
+    tx: Option<RequestTx>,
 }
 
 impl Request {
@@ -103,6 +121,7 @@ impl Request {
             rtk_passthrough_max_tokens: 1200,
             route_context: RouteContext::default(),
             context_occupancy: None,
+            tx: None,
         }
     }
 
@@ -211,7 +230,28 @@ impl Request {
         &self.raw
     }
 
+    /// Consume this request and return its underlying JSON [`Value`] without cloning.
+    pub fn into_value(self) -> Value {
+        self.raw
+    }
+
     pub fn raw_mut(&mut self) -> &mut Value {
+        if let Some(tx) = self.tx.as_mut() {
+            if tx.full_backup.is_none() {
+                // `set()` calls earlier in this transaction already mutated `raw`; fold their
+                // undo log into a true pre-stage backup before taking the mutable reference.
+                let mut backup = self.raw.clone();
+                for (ptr, old_val) in tx.undo.iter().rev() {
+                    if let Some(slot) = backup.pointer_mut(ptr) {
+                        *slot = old_val.clone();
+                    }
+                }
+                tx.full_backup = Some(backup);
+                tx.undo.clear();
+            }
+            tx.touched_raw_mut = true;
+            tx.touched_tools = true;
+        }
         &mut self.raw
     }
 
@@ -228,11 +268,111 @@ impl Request {
     pub fn set(&mut self, pointer: &str, value: Value) -> bool {
         match self.raw.pointer_mut(pointer) {
             Some(slot) => {
-                *slot = value;
+                if *slot == value {
+                    return true;
+                }
+                let prev = std::mem::replace(slot, value);
+                if let Some(tx) = self.tx.as_mut() {
+                    if pointer == "/tools" || pointer.starts_with("/tools/") {
+                        tx.touched_tools = true;
+                    }
+                    if tx.full_backup.is_none() {
+                        tx.undo.push((pointer.to_string(), prev));
+                    }
+                }
                 true
             }
             None => false,
         }
+    }
+
+    pub(crate) fn begin_tx(&mut self) {
+        self.tx = Some(RequestTx {
+            undo: Vec::new(),
+            full_backup: None,
+            block_provenance_backup: self.block_provenance.clone(),
+            dedup_exempt_backup: self.dedup_exempt_pointers.clone(),
+            touched_raw_mut: false,
+            touched_tools: false,
+        });
+    }
+
+    pub(crate) fn tx_mutated(&self) -> bool {
+        let Some(tx) = self.tx.as_ref() else {
+            return false;
+        };
+        if !tx.touched_raw_mut {
+            return !tx.undo.is_empty();
+        }
+        match tx.full_backup.as_ref() {
+            Some(backup) => self.raw != *backup,
+            None => true,
+        }
+    }
+
+    pub(crate) fn tx_tools_unchanged(&self) -> bool {
+        let Some(tx) = self.tx.as_ref() else {
+            return true;
+        };
+        if !tx.touched_tools {
+            return true;
+        }
+        match tx.full_backup.as_ref() {
+            Some(backup) => self.raw.get("tools") == backup.get("tools"),
+            None => false,
+        }
+    }
+
+    /// Temporarily view this request in its pre-transaction state without cloning the full body
+    /// (replays the small `set()` undo log back and forth when `raw_mut()` was never called).
+    pub(crate) fn with_tx_pre_stage<R>(&mut self, f: impl FnOnce(&Request) -> R) -> R {
+        let Some(mut tx) = self.tx.take() else {
+            return f(self);
+        };
+        if let Some(mut backup) = tx.full_backup.take() {
+            std::mem::swap(&mut self.raw, &mut backup);
+            let res = f(self);
+            std::mem::swap(&mut self.raw, &mut backup);
+            tx.full_backup = Some(backup);
+            self.tx = Some(tx);
+            return res;
+        }
+        let mut redo: Vec<(String, Value)> = Vec::with_capacity(tx.undo.len());
+        for (ptr, old_val) in tx.undo.iter().rev() {
+            if let Some(slot) = self.raw.pointer_mut(ptr) {
+                let post_val = std::mem::replace(slot, old_val.clone());
+                redo.push((ptr.clone(), post_val));
+            }
+        }
+        let res = f(self);
+        for (ptr, post_val) in redo.into_iter().rev() {
+            if let Some(slot) = self.raw.pointer_mut(&ptr) {
+                *slot = post_val;
+            }
+        }
+        self.tx = Some(tx);
+        res
+    }
+
+    pub(crate) fn rollback_tx(&mut self) {
+        let Some(tx) = self.tx.take() else {
+            return;
+        };
+        if let Some(backup) = tx.full_backup {
+            self.raw = backup;
+        } else {
+            for (ptr, old_val) in tx.undo.into_iter().rev() {
+                if let Some(slot) = self.raw.pointer_mut(&ptr) {
+                    *slot = old_val;
+                }
+            }
+        }
+        self.block_provenance = tx.block_provenance_backup;
+        self.dedup_exempt_pointers = tx.dedup_exempt_backup;
+    }
+
+    pub(crate) fn commit_tx(&mut self) {
+        self.tx = None;
     }
 }
 
@@ -255,6 +395,11 @@ impl Response {
 
     pub fn raw(&self) -> &Value {
         &self.raw
+    }
+
+    /// Consume this request and return its underlying JSON [`Value`] without cloning.
+    pub fn into_value(self) -> Value {
+        self.raw
     }
 
     pub fn raw_mut(&mut self) -> &mut Value {
@@ -701,6 +846,8 @@ fn is_shell_tool_name(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "bash"
             | "shell"
+            | "powershell"
+            | "pwsh"
             | "run_command"
             | "execute_command"
             | "terminal"
@@ -1032,6 +1179,25 @@ mod tests {
         assert!(req.set("/messages/0/content", Value::String("bye".into())));
         assert_eq!(req.get_str("/messages/0/content"), Some("bye"));
         assert!(!req.set("/nope/0", Value::Null));
+    }
+
+    #[test]
+    fn transaction_rollback_restores_pre_stage_state_after_set_then_raw_mut() {
+        let mut req = Request::parse(
+            ProviderKind::OpenAi,
+            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        req.begin_tx();
+        assert!(req.set("/messages/0/content", Value::String("set-first".into())));
+        req.raw_mut()
+            .get_mut("messages")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()[0]["role"] = Value::String("mutated".into());
+        req.rollback_tx();
+        assert_eq!(req.get_str("/messages/0/content"), Some("hi"));
+        assert_eq!(req.raw()["messages"][0]["role"], "user");
     }
 
     #[test]

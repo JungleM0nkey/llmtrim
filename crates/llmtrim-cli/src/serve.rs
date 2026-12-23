@@ -5619,9 +5619,7 @@ mod imp {
         // `inspect_prefix`, post-pipeline `replay`, and deferred `record_with_provenance`) and
         // effective `ccr_allow_cli_recall` stay 100% consistent under `auto`.
         let (route_label, effective_allow_cli_recall) = if config.auto {
-            let req = llmtrim_core::ir::Request::from_value(kind, value.clone());
-            let adapter = llmtrim_core::provider::for_kind(kind);
-            let preset = llmtrim_core::route(&req, adapter.as_ref());
+            let preset = llmtrim_core::route_value(&value, kind);
             let allow_cli = DenseConfig::preset(preset)
                 .map(|p| p.ccr_allow_cli_recall)
                 .unwrap_or(config.ccr_allow_cli_recall);
@@ -5645,13 +5643,12 @@ mod imp {
 
         // Register raw tool schemas with the daemon recall store so `DESCRIBE` IPC can serve
         // deferred tool schemas by `<toolset_hash>:<name>` or bare `<name>`, delegating to
-        // `llmtrim-core`'s single authoritative extractor.
+        // `llmtrim-core`'s single authoritative extractor without cloning the full request body.
         if let Some(recall_store) = recall
             && value.get("tools").is_some()
         {
-            let req_for_schemas = llmtrim_core::ir::Request::from_value(kind, value.clone());
             let schemas: Vec<(String, String)> =
-                llmtrim_core::stages::tool_stub::extract_raw_tool_schemas(&req_for_schemas)
+                llmtrim_core::stages::tool_stub::extract_raw_tool_schemas_value(&value)
                     .into_iter()
                     .map(|(name, schema)| {
                         let key = if toolset_hash != 0 {
@@ -5690,8 +5687,8 @@ mod imp {
         }
 
         let live_tail_start = (inspection.live_tail_start > 0).then_some(inspection.live_tail_start);
-        let stateful = llmtrim_core::compress_with_session(
-            text,
+        let stateful = llmtrim_core::compress_with_session_value(
+            value.clone(),
             Some(kind),
             config,
             model_override,
@@ -5710,19 +5707,26 @@ mod imp {
 
         // Replay previously-forwarded prefix bytes before deciding whether this turn has a net
         // win. A turn with no fresh savings may still need replay to preserve the provider cache.
-        apply_turn_memo_with_salt(config, memo, &salt, kind, &value, &mut result);
+        let (reused_prefix, replayed_value) =
+            apply_turn_memo_with_salt(config, memo, &salt, kind, &value, &mut result);
 
-        // Never forward a request larger than we received. On tiny or non-chat bodies (e.g.
-        // token-count / auxiliary calls) the input-side stages can't offset the output-control
-        // instruction's fixed cost, so the compressed form is a net token *increase*. Forward
-        // the original verbatim — the "never a bigger bill" guarantee — but still record the
-        // zero-savings row: the dashboard's request count and savings %s must describe ALL
-        // proxied chat traffic, not just the wins (else the % is a self-selected best case).
+        // Never forward a request larger than we received when there is NO memoized prefix to
+        // preserve (`reused_prefix == 0`). When `reused_prefix > 0`, discarding the replayed
+        // prefix back to raw `text` would bust the provider's prompt cache on the entire
+        // conversation, so keep the replayed body.
         //
-        // Memo replay ran above because an older shaped prefix must stay byte-stable even when
-        // this turn has no fresh savings. Passthrough requests never commit candidate bytes the
-        // provider did not actually cache, and `admissions` drops here to roll back any handles.
-        if result.input_tokens_after >= result.input_tokens_before {
+        // Passthrough turns STILL build a deferred memo commit recording `original -> original`
+        // (committed only after upstream accepts 2xx / SSE content) so the memo's contiguous
+        // prefix chain never develops permanent holes on unmodified turns.
+        if reused_prefix == 0 && result.input_tokens_after >= result.input_tokens_before {
+            let passthrough_memo = build_deferred_memo_commit_from_value(
+                config,
+                &salt,
+                &value,
+                &result,
+                value.clone(),
+                BTreeMap::new(),
+            );
             let pending = Pending {
                 provider: kind,
                 model: result.model.clone(),
@@ -5749,7 +5753,7 @@ mod imp {
                 effective_backend,
                 toolset_hash,
                 tool_stub_ran: false,
-                deferred_memo: None,
+                deferred_memo: passthrough_memo,
                 recall: None,
                 committed_recall_handles: Vec::new(),
                 stage_savings: StageSavings::default(),
@@ -5761,8 +5765,17 @@ mod imp {
         // The selected body is a real win (fresh compression and/or stable-prefix replay).
         // Build a deferred memo commit (applied only after upstream commits content / 2xx)
         // instead of mutating `memo` before upstream responds.
-        let deferred_memo =
-            build_deferred_memo_commit(config, &salt, &value, &result, block_provenance);
+        let deferred_memo = match replayed_value {
+            Some(forwarded) => build_deferred_memo_commit_from_value(
+                config,
+                &salt,
+                &value,
+                &result,
+                forwarded,
+                block_provenance,
+            ),
+            None => build_deferred_memo_commit(config, &salt, &value, &result, block_provenance),
+        };
         let stage_savings = compute_stage_savings(&result.stages);
         let tool_stub_ran = result
             .stages
@@ -6014,9 +6027,9 @@ mod imp {
         kind: ProviderKind,
         original: &Value,
         result: &mut llmtrim_core::CompressResult,
-    ) {
+    ) -> (usize, Option<Value>) {
         if !config.memo {
-            return;
+            return (0, None);
         }
         // Carve-out: the n-gram stage rewrites content with whole-conversation-dependent
         // placeholders (`§1`…) backed by an injected legend — splicing an earlier turn's encoding
@@ -6024,27 +6037,28 @@ mod imp {
         // run (catches `auto` routing), and skip the memo entirely for this request when present.
         let ngram_ran = result.stages.iter().any(|s| s.applied && s.name == "ngram");
         if ngram_ran {
-            return;
+            return (0, None);
         }
         let Ok(mut compressed) = serde_json::from_str::<serde_json::Value>(&result.request_json)
         else {
-            return;
+            return (0, None);
         };
         let reused = llmtrim_core::memo::replay(memo, salt, original, &mut compressed);
         if reused == 0 {
             // Either nothing matched (cold prefix) or an unmodelled shape: `compressed` is
-            // unchanged from `result.request_json`, so leave the result (and its counts) as-is.
-            return;
+            // unchanged from `result.request_json`, so leave the result (and its counts) as-is,
+            // returning the already-parsed `Value` to avoid a redundant re-parse on commit.
+            return (0, Some(compressed));
         }
         // Re-serialize the rewritten body and recompute the content+tools token count over it,
         // so `input_after` describes the bytes we actually forward. The counter is the same one
         // `compress_with_config` used (provider + model), so the measure is consistent.
         let Ok(rewritten) = serde_json::to_string(&compressed) else {
-            return;
+            return (0, None);
         };
         let Ok(counter) = llmtrim_core::tokenizer::counter_for(kind, result.model.as_deref())
         else {
-            return;
+            return (reused, Some(compressed));
         };
         let adapter = llmtrim_core::provider::for_kind(kind);
         let req = llmtrim_core::ir::Request::from_value(kind, compressed);
@@ -6056,6 +6070,7 @@ mod imp {
         // the ledger reflects the bytes actually sent.
         result.input_tokens_after = llmtrim_core::tokenizer::Tokens(after);
         result.request_json = rewritten;
+        (reused, Some(req.into_value()))
     }
 
     /// Build a deferred memo commit (applied only after upstream commits content / 2xx) carrying
@@ -6071,6 +6086,27 @@ mod imp {
             return None;
         }
         let forwarded: Value = serde_json::from_str(&result.request_json).ok()?;
+        build_deferred_memo_commit_from_value(
+            config,
+            salt,
+            original,
+            result,
+            forwarded,
+            block_provenance,
+        )
+    }
+
+    fn build_deferred_memo_commit_from_value(
+        config: &DenseConfig,
+        salt: &[u8],
+        original: &Value,
+        result: &llmtrim_core::CompressResult,
+        forwarded: Value,
+        block_provenance: BTreeMap<(usize, u32), BlockProvenance>,
+    ) -> Option<DeferredMemoCommit> {
+        if !config.memo || result.stages.iter().any(|s| s.applied && s.name == "ngram") {
+            return None;
+        }
         Some(DeferredMemoCommit {
             salt: salt.to_vec(),
             original: Arc::new(original.clone()),

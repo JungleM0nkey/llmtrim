@@ -101,22 +101,24 @@ impl Transform for CcrStage {
             return Ok(());
         }
 
-        // Scope strictly to `LiveTail` tool-result blocks; NEVER touch `FrozenPrefix`.
-        let candidate_ptrs: HashSet<String> = if let Some(live_start) = req.live_tail_start() {
-            index
+        // Scope strictly to `LiveTail` tool-result blocks AND NEVER mutate inside an explicit
+        // provider `cache_control` frozen prefix (even when `live_tail_start` stops earlier due
+        // to a memo hole/eviction). `live_tail_start` may only NARROW the cache-safe set, never
+        // widen it into already-cached historical turns.
+        let mut cache_safe: HashSet<String> = crate::cache_zone::compressible_pointers(req, provider)
+            .into_iter()
+            .collect();
+        cache_safe.extend(crate::cache_zone::first_arrival_tool_result_pointers(
+            req, provider,
+        ));
+        let candidate_ptrs: HashSet<String> = match req.live_tail_start() {
+            Some(live_start) => index
                 .results()
                 .iter()
-                .filter(|r| r.turn_index >= live_start)
+                .filter(|r| r.turn_index >= live_start && cache_safe.contains(&r.pointer))
                 .map(|r| r.pointer.clone())
-                .collect()
-        } else {
-            let mut ptrs: HashSet<String> = crate::cache_zone::compressible_pointers(req, provider)
-                .into_iter()
-                .collect();
-            ptrs.extend(crate::cache_zone::first_arrival_tool_result_pointers(
-                req, provider,
-            ));
-            ptrs
+                .collect(),
+            None => cache_safe,
         };
 
         if candidate_ptrs.is_empty() {
@@ -697,6 +699,70 @@ mod tests {
         assert!(
             !cli_stub.contains("llmtrim_recall_query"),
             "CliBash stub must not instruct MCP recall tool: {cli_stub}"
+        );
+    }
+
+    #[test]
+    fn ccr_never_mutates_cache_control_frozen_prefix_even_with_early_live_tail_start() {
+        let huge_old = (0..320)
+            .map(|i| format!("old_cached_line_{i}: alpha beta gamma delta epsilon zeta"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let huge_new = (0..320)
+            .map(|i| format!("new_first_arrival_line_{i}: alpha beta gamma delta epsilon zeta"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = json!({
+            "model": "claude-opus-5-6",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_old", "name": "Read", "input": {"file_path": "src/old.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_old", "content": huge_old}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_new", "name": "Read", "input": {"file_path": "src/new.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t_new",
+                        "content": huge_new,
+                        "cache_control": {"type": "ephemeral"}
+                    }
+                ]}
+            ]
+        });
+        let mut req = Request::from_value(ProviderKind::Anthropic, body);
+        // Simulate a stale/partial memo hit stopping at turn 1 while Anthropic's cache_control
+        // breakpoint is already at turn 3.
+        req.set_live_tail_start(Some(1));
+        req.set_route_context(RouteContext {
+            session_id: "s_cache_safe".into(),
+            backend: EffectiveBackend::AnthropicDirect,
+            recall_cap: RecallCapability::McpTool,
+            ..RouteContext::default()
+        });
+        req.set_recovery_hints(BTreeMap::from([
+            ("/messages/1/content/0/content".into(), "r_old_should_not_fire".into()),
+            ("/messages/3/content/0/content".into(), "r_new_first_arrival".into()),
+        ]));
+
+        let p = for_kind(ProviderKind::Anthropic);
+        CcrStage::default()
+            .apply(&mut req, p.as_ref(), &mut Vec::new())
+            .unwrap();
+
+        assert_eq!(
+            req.get_str("/messages/1/content/0/content").unwrap(),
+            huge_old,
+            "CcrStage must NEVER mutate an already-cached historical turn inside cache_control"
+        );
+        let new_out = req.get_str("/messages/3/content/0/content").unwrap();
+        assert!(
+            new_out.starts_with("[llmtrim:ccr handle=r_new_first_arrival"),
+            "first-arrival tool_result at final cache_control boundary must still compact: {new_out}"
         );
     }
 }

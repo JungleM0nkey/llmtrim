@@ -160,7 +160,12 @@ fn hash_single_tool(scope: &Value, h: &mut u64, feed: &impl Fn(&mut u64, &[u8]))
 /// `RecallStore::register_tool_schemas` (preserving tool order, stripping ephemeral
 /// `cache_control` markers).
 pub fn extract_raw_tool_schemas(req: &Request) -> Vec<(String, String)> {
-    let Some(tools) = req.raw().get("tools").and_then(Value::as_array) else {
+    extract_raw_tool_schemas_value(req.raw())
+}
+
+/// Zero-clone variant operating directly on a parsed request JSON [`Value`].
+pub fn extract_raw_tool_schemas_value(raw: &Value) -> Vec<(String, String)> {
+    let Some(tools) = raw.get("tools").and_then(Value::as_array) else {
         return Vec::new();
     };
     let mut out = Vec::new();

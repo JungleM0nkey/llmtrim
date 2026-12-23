@@ -88,31 +88,30 @@ impl Transform for DedupDeltaStage {
             .map(|r| req.get_str(&r.pointer).map(str::to_string))
             .collect();
 
-        // Candidate pointers: strictly `LiveTail` (`live_tail_start..`) when memo-scoped, or
-        // live-zone + first-arrival pointers when stateless. Frozen prefix items are never mutated.
-        let (candidate_ptrs, strict_prefix_limit): (HashSet<String>, Option<usize>) =
-            if let Some(live_start) = req.live_tail_start() {
-                let ptrs = index
-                    .results()
-                    .iter()
-                    .filter(|r| r.turn_index >= live_start)
-                    .map(|r| r.pointer.clone())
-                    .collect();
-                (ptrs, Some(live_start))
-            } else {
-                let mut ptrs: HashSet<String> = crate::cache_zone::compressible_pointers(req, provider)
-                    .into_iter()
-                    .collect();
-                ptrs.extend(crate::cache_zone::first_arrival_tool_result_pointers(
-                    req, provider,
-                ));
-                (ptrs, None)
-            };
+        // Candidate pointers: strictly `LiveTail` intersected with `cache_safe` so explicit
+        // provider `cache_control` frozen prefixes are NEVER mutated even when `live_tail_start`
+        // stops earlier due to a memo hole/eviction.
+        let mut cache_safe: HashSet<String> = crate::cache_zone::compressible_pointers(req, provider)
+            .into_iter()
+            .collect();
+        cache_safe.extend(crate::cache_zone::first_arrival_tool_result_pointers(
+            req, provider,
+        ));
+        let candidate_ptrs: HashSet<String> = match req.live_tail_start() {
+            Some(live_start) => index
+                .results()
+                .iter()
+                .filter(|r| r.turn_index >= live_start && cache_safe.contains(&r.pointer))
+                .map(|r| r.pointer.clone())
+                .collect(),
+            None => cache_safe,
+        };
 
         let assume_rtk = req.assume_rtk_shell();
         let rtk_max = req.rtk_passthrough_max_tokens();
 
         let mut mutations: Vec<(String, usize, u32, String, BlockProvenance)> = Vec::new();
+        let mut mutated_indices: HashSet<usize> = HashSet::new();
         let mut exempt_ptrs: Vec<String> = Vec::new();
 
         for (idx, rec) in index.results().iter().enumerate() {
@@ -133,7 +132,10 @@ impl Transform for DedupDeltaStage {
                 continue;
             };
 
-            let ancestor_limit = strict_prefix_limit.unwrap_or(rec.turn_index);
+            // Search all strictly earlier turns in the current request (`0..rec.turn_index`),
+            // never clamped to a stale `live_tail_start`. Ancestors mutated earlier in this
+            // pass are skipped via `mutated_indices`.
+            let ancestor_limit = rec.turn_index;
             if ancestor_limit == 0 {
                 continue;
             }
@@ -141,8 +143,7 @@ impl Transform for DedupDeltaStage {
             // Anti-deadlock & escalation guards for FileRead (evaluated FIRST).
             if let TargetKey::FileRead {
                 canonical_path,
-                offset,
-                limit,
+                ..
             } = target_key
             {
                 let last_read = find_most_recent_file_read(
@@ -162,16 +163,12 @@ impl Transform for DedupDeltaStage {
                         continue;
                     }
                     // Guard 2: Re-Read Escalation if prior read was emitted non-verbatim.
-                    if ancestor_was_compressed(req, prev_rec, raw_texts[prev_idx].as_deref()) {
+                    if mutated_indices.contains(&prev_idx)
+                        || ancestor_was_compressed(req, prev_rec, raw_texts[prev_idx].as_deref())
+                    {
                         exempt_ptrs.push(rec.pointer.clone());
                         continue;
                     }
-                }
-                // Guard 3: Explicit narrow slice under ccr_trigger_tokens stays verbatim.
-                if (offset.is_some() || limit.is_some())
-                    && estimate_tokens(curr_raw) < self.ccr_trigger_tokens
-                {
-                    continue;
                 }
             }
 
@@ -185,10 +182,13 @@ impl Transform for DedupDeltaStage {
             let curr_hash = stable_hash64(curr_norm.text.as_bytes());
             let curr_len = curr_norm.text.len();
 
-            // Rule A — Exact Duplicate against any in-context ancestor with matching TargetKey.
+            // Rule A — Exact Duplicate against any in-context verbatim ancestor with matching
+            // TargetKey. Applies to both full-file reads and identical narrow slices (once
+            // Guards 1 & 2 above have passed).
             if let Some((anc_rec, _)) = find_exact_ancestor(
                 index.results(),
                 &raw_texts,
+                &mutated_indices,
                 target_key,
                 ancestor_limit,
                 rec.turn_index,
@@ -206,6 +206,7 @@ impl Transform for DedupDeltaStage {
                     inv.tool_name, target_label, anc_id, curr_norm.line_count, curr_hash
                 );
                 if estimate_tokens(&replacement) < estimate_tokens(curr_raw) {
+                    mutated_indices.insert(idx);
                     mutations.push((
                         rec.pointer.clone(),
                         rec.turn_index,
@@ -214,6 +215,14 @@ impl Transform for DedupDeltaStage {
                         BlockProvenance::Dedup,
                     ));
                 }
+                continue;
+            }
+
+            // Guard 3: Explicit narrow slice under ccr_trigger_tokens stays verbatim for Rule B.
+            if let TargetKey::FileRead { offset, limit, .. } = target_key
+                && (offset.is_some() || limit.is_some())
+                && estimate_tokens(curr_raw) < self.ccr_trigger_tokens
+            {
                 continue;
             }
 
@@ -239,6 +248,7 @@ impl Transform for DedupDeltaStage {
                 req,
                 index.results(),
                 &raw_texts,
+                &mutated_indices,
                 canonical_path,
                 ancestor_limit,
                 rec.turn_index,
@@ -270,6 +280,7 @@ impl Transform for DedupDeltaStage {
 
             let delta_tokens = estimate_tokens(&candidate_out);
             if (delta_tokens as f32) < (raw_tokens as f32 * self.max_diff_token_ratio) {
+                mutated_indices.insert(idx);
                 mutations.push((
                     rec.pointer.clone(),
                     rec.turn_index,
@@ -432,6 +443,7 @@ fn find_most_recent_file_read<'a>(
 fn find_exact_ancestor<'a>(
     results: &'a [ToolResultRecord],
     raw_texts: &[Option<String>],
+    mutated_indices: &HashSet<usize>,
     target_key: &TargetKey,
     ancestor_limit: usize,
     candidate_turn: usize,
@@ -441,7 +453,7 @@ fn find_exact_ancestor<'a>(
 ) -> Option<(&'a ToolResultRecord, usize)> {
     let upper = ancestor_limit.min(candidate_turn);
     for (idx, r) in results.iter().enumerate().rev() {
-        if r.turn_index >= upper || r.is_error {
+        if r.turn_index >= upper || r.is_error || mutated_indices.contains(&idx) {
             continue;
         }
         let Some(anc_key) = r.invocation.as_ref().and_then(|i| i.target_key.as_ref()) else {
@@ -469,13 +481,14 @@ fn find_latest_verbatim_full_file_ancestor<'a>(
     req: &Request,
     results: &'a [ToolResultRecord],
     raw_texts: &[Option<String>],
+    mutated_indices: &HashSet<usize>,
     canonical_path: &str,
     ancestor_limit: usize,
     candidate_turn: usize,
 ) -> Option<(usize, &'a ToolResultRecord)> {
     let upper = ancestor_limit.min(candidate_turn);
     for (idx, r) in results.iter().enumerate().rev() {
-        if r.turn_index >= upper || r.is_error {
+        if r.turn_index >= upper || r.is_error || mutated_indices.contains(&idx) {
             continue;
         }
         let Some(TargetKey::FileRead {
@@ -635,5 +648,52 @@ mod tests {
         let out = req.get_str("/messages/3/content/0/content").unwrap();
         assert!(!out.starts_with("[llmtrim:"), "re-read after skeletonized read must be verbatim");
         assert!(req.is_dedup_exempt("/messages/3/content/0/content"));
+    }
+
+    #[test]
+    fn dedup_delta_finds_ancestors_past_stale_live_tail_start_and_respects_cache_control() {
+        let content = "pub fn stable_symbol() -> usize { 42 }\n".repeat(90);
+        let body = json!({
+            "model": "claude-opus-5-6",
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_r1", "name": "Read", "input": {"file_path": "src/lib.rs", "offset": 1, "limit": 90}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_r1", "content": content}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_r2", "name": "Read", "input": {"file_path": "src/lib.rs", "offset": 1, "limit": 90}}
+                ]},
+                {"role": "user", "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t_r2",
+                        "content": content,
+                        "cache_control": {"type": "ephemeral"}
+                    }
+                ]}
+            ]
+        });
+        let mut req = Request::from_value(ProviderKind::Anthropic, body);
+        // Stale live_tail_start=1 (before t_r1 at turn 2): t_r1 must remain untouched (frozen
+        // by cache_control on turn 4) AND still serve as a verbatim ancestor for t_r2 at turn 4.
+        req.set_live_tail_start(Some(1));
+        let p = for_kind(ProviderKind::Anthropic);
+        DedupDeltaStage::default()
+            .apply(&mut req, p.as_ref(), &mut Vec::new())
+            .unwrap();
+
+        assert_eq!(
+            req.get_str("/messages/2/content/0/content").unwrap(),
+            content,
+            "turn 2 inside cache_control prefix must remain untouched"
+        );
+        let out = req.get_str("/messages/4/content/0/content").unwrap();
+        assert!(
+            out.starts_with("[llmtrim:dedup]"),
+            "identical repeat slice at turn 4 must dedup against verbatim turn 2 even with stale live_tail_start: {out}"
+        );
     }
 }
