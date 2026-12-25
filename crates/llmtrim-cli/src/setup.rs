@@ -62,7 +62,25 @@ pub fn unset_hint() -> &'static str {
 /// portable, high-value core. The CIDR entries are harmless where ignored.
 /// Shared with skip-login's Claude `settings.json` env package so shell profile and settings
 /// agree on the bypass list (see `statusline::SubAuthProxyEnv`).
-pub(crate) const NO_PROXY: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fd00::/8,*.local";
+pub(crate) const NO_PROXY: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fd00::/8,*.local,daily-cloudcode-pa.googleapis.com";
+
+/// Optional fail-open front-door proxy config (`~/.llmtrim/front.json`).
+/// When present, clients point `HTTP_PROXY`/`HTTPS_PROXY` at `front_port` (`llmtrim-front`,
+/// always-on fail-open tunnel) while the `llmtrim` MITM daemon listens on `backend_port`.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FrontProxyConfig {
+    pub front_port: u16,
+    pub backend_port: u16,
+}
+
+/// Read `~/.llmtrim/front.json` if configured and valid (`front_port != backend_port`).
+pub fn front_proxy_config() -> Option<FrontProxyConfig> {
+    let path = crate::daemon::home_dir().ok()?.join("front.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let cfg: FrontProxyConfig = serde_json::from_str(&text).ok()?;
+    (cfg.front_port > 0 && cfg.backend_port > 0 && cfg.front_port != cfg.backend_port)
+        .then_some(cfg)
+}
 
 /// Default interceptor port; the scan for a free port starts here. Chosen to be unassigned
 /// by IANA and below the OS ephemeral range (so it isn't grabbed as a transient client port),
@@ -194,7 +212,8 @@ fn choose_port(explicit: Option<u16>, running: Option<u16>, configured: Option<u
 /// first-install case). `running` is the live daemon's port, if any. Used by `setup` and the
 /// `start` command so both agree on the same port without drifting.
 pub fn resolve_port(explicit: Option<u16>, running: Option<u16>) -> Result<u16> {
-    match choose_port(explicit, running, configured_port()) {
+    let front_backend = front_proxy_config().map(|fc| fc.backend_port);
+    match choose_port(explicit, running, front_backend.or_else(configured_port)) {
         PortChoice::Use(p) => Ok(p),
         PortChoice::ScanFrom(start) => first_free_port(start, 64)
             .with_context(|| format!("no free port in {start}..={}", start.saturating_add(64))),
@@ -216,20 +235,28 @@ pub(crate) fn parse_proxy_port(text: &str) -> Option<u16> {
 /// daemon's. On POSIX we scan **all** candidate profiles (not only `$SHELL`'s default) so a
 /// fish-only install still reports the port when the login shell is bash, and vice versa.
 pub fn configured_port() -> Option<u16> {
-    #[cfg(windows)]
+    let env_port = {
+        #[cfg(windows)]
+        {
+            user_env_key()
+                .ok()
+                .and_then(|env| env.get_value::<String, _>("HTTPS_PROXY").ok())
+                .and_then(|v| parse_proxy_port(&v))
+        }
+        #[cfg(not(windows))]
+        {
+            let Ok(home) = std::env::var("HOME") else {
+                return None;
+            };
+            configured_port_in(std::path::Path::new(&home))
+        }
+    };
+    if let Some(fc) = front_proxy_config()
+        && env_port == Some(fc.front_port)
     {
-        user_env_key()
-            .ok()
-            .and_then(|env| env.get_value::<String, _>("HTTPS_PROXY").ok())
-            .and_then(|v| parse_proxy_port(&v))
+        return Some(fc.backend_port);
     }
-    #[cfg(not(windows))]
-    {
-        let Ok(home) = std::env::var("HOME") else {
-            return None;
-        };
-        configured_port_in(std::path::Path::new(&home))
-    }
+    env_port
 }
 
 /// Inner seam for [`configured_port`]: first `127.0.0.1:<port>` found in any candidate
@@ -1285,7 +1312,10 @@ fn user_env_has_proxy() -> bool {
 pub fn wire_env_windows(port: u16) -> Result<()> {
     crate::serve::ensure_ca()?;
     let ca = crate::serve::ca_cert_path()?.to_string_lossy().to_string();
-    let proxy = format!("http://127.0.0.1:{port}");
+    // When a fail-open front proxy is configured, clients MUST keep pointing at `front_port`
+    // while `llmtrim` serves behind it on `backend_port`.
+    let advertised_port = front_proxy_config().map_or(port, |fc| fc.front_port);
+    let proxy = format!("http://127.0.0.1:{advertised_port}");
     set_user_env(&proxy, &ca)?;
     broadcast_env_change();
     Ok(())
@@ -1294,8 +1324,17 @@ pub fn wire_env_windows(port: u16) -> Result<()> {
 /// Windows: clear the interceptor env from `HKCU\Environment` (and broadcast) when the daemon
 /// stops, so a terminal or app launched afterwards doesn't route at the now-dead proxy. Returns
 /// true if anything was set. Idempotent: clearing an already-clear env is not an error.
+///
+/// When `llmtrim-front` is configured and live on `front_port`, keeps `HTTPS_PROXY` pointed at
+/// the fail-open front door so active and newly-launched sessions continue working directly
+/// while `llmtrim` is stopped and automatically resume compression the instant it starts again.
 #[cfg(windows)]
 pub fn unwire_env_windows() -> Result<bool> {
+    if let Some(fc) = front_proxy_config()
+        && crate::daemon::probe_port(fc.front_port)
+    {
+        return Ok(false);
+    }
     let cleared = clear_user_env()?;
     if cleared {
         broadcast_env_change();
