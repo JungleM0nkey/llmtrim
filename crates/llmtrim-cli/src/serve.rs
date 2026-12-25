@@ -536,7 +536,9 @@ mod imp {
     /// the upstream commits content (first SSE content frame or successful non-streaming 2xx).
     #[derive(Clone)]
     struct DeferredMemoCommit {
+        #[cfg(test)]
         salt: Vec<u8>,
+        hashes: Arc<llmtrim_core::memo::PrefixHashes>,
         original: Arc<Value>,
         forwarded: Arc<Value>,
         block_provenance: BTreeMap<(usize, u32), BlockProvenance>,
@@ -544,9 +546,9 @@ mod imp {
 
     impl DeferredMemoCommit {
         fn commit(self, memo: &Memo) {
-            llmtrim_core::memo::record_with_provenance(
+            llmtrim_core::memo::record_with_provenance_and_hashes(
                 memo,
-                &self.salt,
+                &self.hashes,
                 &self.original,
                 &self.forwarded,
                 &self.block_provenance,
@@ -653,6 +655,74 @@ mod imp {
         })
     }
 
+    /// Process-local session-scoped recall capability cache for server-side delta-sync turns
+    /// (e.g. Claude Code Anthropic delta continuations that omit `tools[]` because tools are
+    /// already cached on the server session). Keyed strictly by explicit `cc_session_id` with a
+    /// 2-hour TTL and 4096-entry cap so unrelated clients never share capabilities.
+    static SESSION_RECALL_CAP: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<String, (RecallCapability, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+    const SESSION_RECALL_CAP_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+    const SESSION_RECALL_CAP_MAX: usize = 4096;
+
+    fn record_session_recall_cap(session_id: &str, cap: RecallCapability) {
+        let map = SESSION_RECALL_CAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let Ok(mut guard) = map.lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if guard.len() >= SESSION_RECALL_CAP_MAX {
+            guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= SESSION_RECALL_CAP_TTL);
+            if guard.len() >= SESSION_RECALL_CAP_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(session_id.to_string(), (cap, now));
+    }
+
+    fn lookup_session_recall_cap(session_id: &str) -> Option<RecallCapability> {
+        let map = SESSION_RECALL_CAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let Ok(guard) = map.lock() else {
+            return None;
+        };
+        let (cap, ts) = guard.get(session_id)?;
+        (std::time::Instant::now().saturating_duration_since(*ts) <= SESSION_RECALL_CAP_TTL)
+            .then_some(*cap)
+    }
+
+    /// True when `value` carries an orphan `tool_result` (a `tool_result` whose `tool_use_id`
+    /// does not appear in any `tool_use` inside `messages[]`), structurally proving it is a
+    /// server-side delta continuation of an existing session rather than a standalone side call.
+    fn is_delta_tool_continuation(value: &Value) -> bool {
+        let Some(messages) = value.get("messages").and_then(Value::as_array) else {
+            return false;
+        };
+        let mut seen_tool_uses: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for msg in messages {
+            let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("tool_use") => {
+                        if let Some(id) = block.get("id").and_then(Value::as_str) {
+                            seen_tool_uses.insert(id);
+                        }
+                    }
+                    Some("tool_result") => {
+                        if let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
+                            && !seen_tool_uses.contains(id)
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
     /// Detect how the agent on this request can recover an evicted CCR payload.
     fn detect_recall_capability(value: &Value, allow_cli_recall: bool) -> RecallCapability {
         if has_tool_named(
@@ -665,6 +735,33 @@ mod imp {
         } else {
             RecallCapability::None
         }
+    }
+
+    fn resolve_recall_capability(
+        value: &Value,
+        allow_cli_recall: bool,
+        explicit_session_id: Option<&str>,
+    ) -> RecallCapability {
+        let has_tools = value
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let cap = detect_recall_capability(value, allow_cli_recall);
+        if has_tools {
+            if let Some(sid) = explicit_session_id {
+                record_session_recall_cap(sid, cap);
+            }
+            return cap;
+        }
+        // Delta continuation turn (`tools[]` omitted because server already holds the session's
+        // tool definitions): inherit the session's verified recall capability.
+        if let Some(sid) = explicit_session_id
+            && is_delta_tool_continuation(value)
+            && let Some(cached) = lookup_session_recall_cap(sid)
+        {
+            return cached;
+        }
+        cap
     }
 
     /// True when the agent advertises `llmtrim_tool_describe` in `request["tools"]`.
@@ -707,6 +804,7 @@ mod imp {
         value: &Value,
         kind: ProviderKind,
         session_id: String,
+        explicit_session_id: Option<&str>,
         allow_cli_recall: bool,
         model_override: Option<&str>,
         hint: &RouteHint,
@@ -732,7 +830,7 @@ mod imp {
             .as_ref()
             .and_then(|b| b.lock().ok().map(|mut g| g.is_open(backend, toolset_hash)))
             .unwrap_or(false);
-        let recall_cap = detect_recall_capability(value, allow_cli_recall);
+        let recall_cap = resolve_recall_capability(value, allow_cli_recall, explicit_session_id);
         let tool_describe_available = detect_tool_describe_available(value);
         let cache_rates = cache_rates_for(backend, kind, effective_model);
         (
@@ -2382,21 +2480,20 @@ mod imp {
         llmtrim_core::context_window(m).map_or(128_000, i64::from)
     }
 
-    /// Parse a forwarded request body into its breakdown attribution (blocks + identity + window).
-    /// Best-effort: returns `None` on a non-JSON body or when no blocks were found.
-    fn attribute_for_breakdown(
-        json: &str,
+    /// Attribute a forwarded request body (`Value`) into its breakdown blocks + identity + window.
+    /// Best-effort: returns `None` when no blocks were found.
+    fn attribute_for_breakdown_value(
+        body: &serde_json::Value,
         kind: ProviderKind,
         model: Option<&str>,
         cc_session_id: Option<String>,
     ) -> Option<BreakdownPending> {
-        let body: serde_json::Value = serde_json::from_str(json).ok()?;
         let counter = llmtrim_core::tokenizer::counter_for(kind, model).ok()?;
-        let blocks = llmtrim_core::attribution::attribute(&body, kind, counter.as_ref());
+        let blocks = llmtrim_core::attribution::attribute(body, kind, counter.as_ref());
         if blocks.is_empty() {
             return None;
         }
-        let identity = llmtrim_core::attribution::extract_identity(&body, kind);
+        let identity = llmtrim_core::attribution::extract_identity(body, kind);
         Some(BreakdownPending {
             blocks,
             identity,
@@ -3053,6 +3150,7 @@ mod imp {
                 parts.headers.remove(header::CONTENT_ENCODING);
             }
             if provider == ProviderKind::Anthropic
+                && crate::reroute::context_limit::must_compact(cc_session_id.as_deref())
                 && let Some(mut anthropic) = std::str::from_utf8(&bytes)
                     .ok()
                     .and_then(|t| serde_json::from_str::<Value>(t).ok())
@@ -3071,11 +3169,16 @@ mod imp {
                         )
                         .into();
                     }
-                    crate::reroute::context_limit::InboundAction::Allow { .. } => {
+                    crate::reroute::context_limit::InboundAction::Allow {
+                        rewrote_compact: true,
+                    } => {
                         if let Ok(serialized) = serde_json::to_vec(&anthropic) {
                             bytes = Bytes::from(serialized);
                         }
                     }
+                    crate::reroute::context_limit::InboundAction::Allow {
+                        rewrote_compact: false,
+                    } => {}
                 }
             }
             // Compact turns use an isolated candidate plan. Every attempt is rebuilt from these
@@ -5634,6 +5737,7 @@ mod imp {
             &value,
             kind,
             recovery_scope,
+            cc_session_id.as_deref(),
             allow_cli_recall,
             model_override,
             route_hint,
@@ -5664,9 +5768,8 @@ mod imp {
             }
         }
 
-        // Pre-pipeline `memo::inspect_prefix`: compute `live_tail_start`, prior per-block
-        // provenance, and emitted recall handles in one pass, then touch active pins in
-        // O(handles) without scanning frozen text.
+        // Pre-pipeline `memo::inspect_prefix_with_hashes`: hash `original` ONCE and reuse
+        // `prefix_hashes` across replay and deferred commit (cuts megabyte base64 hashing 3×).
         let salt = memo_salt(
             kind,
             effective_backend,
@@ -5674,11 +5777,15 @@ mod imp {
             config,
             route_label,
         );
-        let inspection = if config.memo {
-            llmtrim_core::memo::inspect_prefix(memo, &salt, &value)
+        let (inspection, prefix_hashes) = if config.memo {
+            llmtrim_core::memo::inspect_prefix_with_hashes(memo, &salt, &value)
         } else {
-            PrefixInspection::default()
+            (
+                PrefixInspection::default(),
+                llmtrim_core::memo::PrefixHashes::default(),
+            )
         };
+        let prefix_hashes = Arc::new(prefix_hashes);
         let recall_ref = recall.map(Arc::as_ref);
         let mut session_lookup =
             ServeSessionLookup::new(route_ctx, recall_ref, inspection.provenance.clone());
@@ -5687,7 +5794,7 @@ mod imp {
         }
 
         let live_tail_start = (inspection.live_tail_start > 0).then_some(inspection.live_tail_start);
-        let stateful = llmtrim_core::compress_with_session_value(
+        let stateful = llmtrim_core::compress_with_session_value_raw(
             value.clone(),
             Some(kind),
             config,
@@ -5701,50 +5808,77 @@ mod imp {
             recall: recall_ref,
             handles: std::mem::take(&mut session_lookup.admitted_handles),
         };
-        let stateful = stateful.ok()?;
-        let mut result = stateful.result;
-        let block_provenance = stateful.block_provenance;
+        let mut raw = stateful.ok()?;
+        let block_provenance = std::mem::take(&mut raw.block_provenance);
 
-        // Replay previously-forwarded prefix bytes before deciding whether this turn has a net
-        // win. A turn with no fresh savings may still need replay to preserve the provider cache.
-        let (reused_prefix, replayed_value) =
-            apply_turn_memo_with_salt(config, memo, &salt, kind, &value, &mut result);
+        // Replay previously-forwarded prefix bytes directly on `raw.value` (zero intermediate
+        // JSON serialize/re-parse!) before deciding whether this turn has a net win.
+        let ngram_ran = raw.stages.iter().any(|s| s.applied && s.name == "ngram");
+        let replay_outcome = if config.memo && !ngram_ran {
+            let outcome = llmtrim_core::memo::replay_with_hashes(
+                memo,
+                &prefix_hashes,
+                &value,
+                &mut raw.value,
+            );
+            if outcome.mutated_compressed
+                && let Ok(counter) =
+                    llmtrim_core::tokenizer::counter_for(kind, raw.model.as_deref())
+            {
+                let adapter = llmtrim_core::provider::for_kind(kind);
+                let req = llmtrim_core::ir::Request::from_value(kind, raw.value);
+                let after = llmtrim_core::pipeline::content_tokens(
+                    &req,
+                    adapter.as_ref(),
+                    counter.as_ref(),
+                );
+                raw.input_tokens_after = llmtrim_core::tokenizer::Tokens(after);
+                raw.value = req.into_value();
+            }
+            outcome
+        } else {
+            llmtrim_core::memo::ReplayOutcome::default()
+        };
 
-        // Never forward a request larger than we received when there is NO memoized prefix to
-        // preserve (`reused_prefix == 0`). When `reused_prefix > 0`, discarding the replayed
-        // prefix back to raw `text` would bust the provider's prompt cache on the entire
-        // conversation, so keep the replayed body.
+        // Never forward a request larger than we received when NO compressed prefix is being
+        // preserved (`!replay_outcome.prefix_changed`). When `prefix_changed == true`, discarding
+        // the replayed prefix back to raw `text` would bust the provider's prompt cache on the
+        // entire conversation, so keep the replayed body. When all matched prefix turns were
+        // recorded verbatim (`original -> original`, e.g. repeated tiny Haiku pings),
+        // `prefix_changed` is `false`, so inflating turns (`after >= before`) still pass through
+        // verbatim instead of shipping `output_control` bloat!
         //
         // Passthrough turns STILL build a deferred memo commit recording `original -> original`
         // (committed only after upstream accepts 2xx / SSE content) so the memo's contiguous
         // prefix chain never develops permanent holes on unmodified turns.
-        if reused_prefix == 0 && result.input_tokens_after >= result.input_tokens_before {
-            let passthrough_memo = build_deferred_memo_commit_from_value(
+        if !replay_outcome.prefix_changed && raw.input_tokens_after >= raw.input_tokens_before {
+            let passthrough_memo = build_deferred_memo_commit_from_hashes(
                 config,
+                ngram_ran,
                 &salt,
+                Arc::clone(&prefix_hashes),
                 &value,
-                &result,
                 value.clone(),
                 BTreeMap::new(),
             );
             let pending = Pending {
                 provider: kind,
-                model: result.model.clone(),
-                tokenizer: result.tokenizer_label.clone(),
-                exact: result.tokenizer_exact,
-                input_before: result.input_tokens_before.0 as i64,
-                input_after: result.input_tokens_before.0 as i64,
+                model: raw.model.clone(),
+                tokenizer: raw.tokenizer_label.clone(),
+                exact: raw.tokenizer_exact,
+                input_before: raw.input_tokens_before.0 as i64,
+                input_after: raw.input_tokens_before.0 as i64,
                 compress_micros: started.elapsed().as_micros() as i64,
                 plan: String::new(),
                 original: None,
                 // The forwarded original carries no shaping instruction.
                 output_shaped: false,
-                frozen_input_tokens: Some(result.frozen_input_tokens.0 as i64),
-                // Passthrough forwards the original verbatim — attribute that body.
-                breakdown: attribute_for_breakdown(
-                    text,
+                frozen_input_tokens: Some(raw.frozen_input_tokens.0 as i64),
+                // Passthrough forwards the original verbatim — attribute that `Value` directly.
+                breakdown: attribute_for_breakdown_value(
+                    &value,
                     kind,
-                    result.model.as_deref(),
+                    raw.model.as_deref(),
                     cc_session_id.clone(),
                 ),
                 reroute: None,
@@ -5762,49 +5896,48 @@ mod imp {
             return Some((text.to_string(), pending));
         }
 
+        // Single final serialization of the forwarded JSON body.
+        let request_json = serde_json::to_string(&raw.value).ok()?;
+        let breakdown = attribute_for_breakdown_value(
+            &raw.value,
+            kind,
+            raw.model.as_deref(),
+            cc_session_id,
+        );
         // The selected body is a real win (fresh compression and/or stable-prefix replay).
         // Build a deferred memo commit (applied only after upstream commits content / 2xx)
         // instead of mutating `memo` before upstream responds.
-        let deferred_memo = match replayed_value {
-            Some(forwarded) => build_deferred_memo_commit_from_value(
-                config,
-                &salt,
-                &value,
-                &result,
-                forwarded,
-                block_provenance,
-            ),
-            None => build_deferred_memo_commit(config, &salt, &value, &result, block_provenance),
-        };
-        let stage_savings = compute_stage_savings(&result.stages);
-        let tool_stub_ran = result
+        let deferred_memo = build_deferred_memo_commit_from_hashes(
+            config,
+            ngram_ran,
+            &salt,
+            prefix_hashes,
+            &value,
+            raw.value,
+            block_provenance,
+        );
+        let stage_savings = compute_stage_savings(&raw.stages);
+        let tool_stub_ran = raw
             .stages
             .iter()
             .any(|s| s.applied && s.name == "tool_stub");
         let compress_micros = started.elapsed().as_micros() as i64;
-        let (surviving_handles, admitted_pairs) = admissions.commit(&result.request_json);
+        let (surviving_handles, admitted_pairs) = admissions.commit(&request_json);
         let pending = Pending {
             // The detected kind, not the host fallback — `handle_response` reads the response
             // usage with this provider's field shapes, so it must match what we compressed as.
             provider: kind,
-            model: result.model.clone(),
-            tokenizer: result.tokenizer_label.clone(),
-            exact: result.tokenizer_exact,
-            input_before: result.input_tokens_before.0 as i64,
-            input_after: result.input_tokens_after.0 as i64,
+            model: raw.model.clone(),
+            tokenizer: raw.tokenizer_label.clone(),
+            exact: raw.tokenizer_exact,
+            input_before: raw.input_tokens_before.0 as i64,
+            input_after: raw.input_tokens_after.0 as i64,
             compress_micros,
-            plan: serde_json::to_string(&result.plan).unwrap_or_default(),
+            plan: serde_json::to_string(&raw.plan).unwrap_or_default(),
             original: None,
-            output_shaped: result.output_shaped,
-            frozen_input_tokens: Some(result.frozen_input_tokens.0 as i64),
-            // Attribute the compressed body we actually forward — its tokens are what the
-            // provider bills, so it matches the usage we reconcile against.
-            breakdown: attribute_for_breakdown(
-                &result.request_json,
-                kind,
-                result.model.as_deref(),
-                cc_session_id,
-            ),
+            output_shaped: raw.output_shaped,
+            frozen_input_tokens: Some(raw.frozen_input_tokens.0 as i64),
+            breakdown,
             reroute: None,
             fallback: None,
             compact: None,
@@ -5819,12 +5952,12 @@ mod imp {
         };
         capture_pair(
             text,
-            &result.request_json,
+            &request_json,
             &pending,
-            &result.stages,
+            &raw.stages,
             &admitted_pairs,
         );
-        Some((result.request_json, pending))
+        Some((request_json, pending))
     }
 
     /// Opt-in QA capture: when a capture dir is set (`LLMTRIM_CAPTURE_DIR` env or `capture_dir`
@@ -6014,101 +6147,23 @@ mod imp {
         .into_bytes()
     }
 
-    /// Apply the turn-stability memo to a freshly compressed `result`, in place. Replays an
-    /// already-seen conversation prefix's compressed `content` verbatim (keeping the provider
-    /// prefix cache warm) without recording this candidate. On reuse it recomputes
-    /// `input_tokens_after` over the rewritten body so the recorded savings reflect what is
-    /// actually sent. No-op (full stateless behavior) when the flag is off, the n-gram carve-out
-    /// applies, or the JSON can't be re-parsed.
-    fn apply_turn_memo_with_salt(
+    /// Build a deferred memo commit from pre-computed `PrefixHashes` (zero re-hashing on commit).
+    fn build_deferred_memo_commit_from_hashes(
         config: &DenseConfig,
-        memo: &Memo,
-        salt: &[u8],
-        kind: ProviderKind,
+        ngram_ran: bool,
+        _salt: &[u8],
+        hashes: Arc<llmtrim_core::memo::PrefixHashes>,
         original: &Value,
-        result: &mut llmtrim_core::CompressResult,
-    ) -> (usize, Option<Value>) {
-        if !config.memo {
-            return (0, None);
-        }
-        // Carve-out: the n-gram stage rewrites content with whole-conversation-dependent
-        // placeholders (`§1`…) backed by an injected legend — splicing an earlier turn's encoding
-        // into a differently-numbered legend would corrupt it. Detect it from the *effective*
-        // run (catches `auto` routing), and skip the memo entirely for this request when present.
-        let ngram_ran = result.stages.iter().any(|s| s.applied && s.name == "ngram");
-        if ngram_ran {
-            return (0, None);
-        }
-        let Ok(mut compressed) = serde_json::from_str::<serde_json::Value>(&result.request_json)
-        else {
-            return (0, None);
-        };
-        let reused = llmtrim_core::memo::replay(memo, salt, original, &mut compressed);
-        if reused == 0 {
-            // Either nothing matched (cold prefix) or an unmodelled shape: `compressed` is
-            // unchanged from `result.request_json`, so leave the result (and its counts) as-is,
-            // returning the already-parsed `Value` to avoid a redundant re-parse on commit.
-            return (0, Some(compressed));
-        }
-        // Re-serialize the rewritten body and recompute the content+tools token count over it,
-        // so `input_after` describes the bytes we actually forward. The counter is the same one
-        // `compress_with_config` used (provider + model), so the measure is consistent.
-        let Ok(rewritten) = serde_json::to_string(&compressed) else {
-            return (0, None);
-        };
-        let Ok(counter) = llmtrim_core::tokenizer::counter_for(kind, result.model.as_deref())
-        else {
-            return (reused, Some(compressed));
-        };
-        let adapter = llmtrim_core::provider::for_kind(kind);
-        let req = llmtrim_core::ir::Request::from_value(kind, compressed);
-        let after =
-            llmtrim_core::pipeline::content_tokens(&req, adapter.as_ref(), counter.as_ref());
-        // Memo hit: always forward the frozen-prefix body. Discarding it to chase a
-        // slightly smaller fresh compression rewrites historical items and busts the
-        // provider prefix cache (OMP/Grok agent loops). `after` is still recorded so
-        // the ledger reflects the bytes actually sent.
-        result.input_tokens_after = llmtrim_core::tokenizer::Tokens(after);
-        result.request_json = rewritten;
-        (reused, Some(req.into_value()))
-    }
-
-    /// Build a deferred memo commit (applied only after upstream commits content / 2xx) carrying
-    /// explicit per-block compression provenance.
-    fn build_deferred_memo_commit(
-        config: &DenseConfig,
-        salt: &[u8],
-        original: &Value,
-        result: &llmtrim_core::CompressResult,
-        block_provenance: BTreeMap<(usize, u32), BlockProvenance>,
-    ) -> Option<DeferredMemoCommit> {
-        if !config.memo || result.stages.iter().any(|s| s.applied && s.name == "ngram") {
-            return None;
-        }
-        let forwarded: Value = serde_json::from_str(&result.request_json).ok()?;
-        build_deferred_memo_commit_from_value(
-            config,
-            salt,
-            original,
-            result,
-            forwarded,
-            block_provenance,
-        )
-    }
-
-    fn build_deferred_memo_commit_from_value(
-        config: &DenseConfig,
-        salt: &[u8],
-        original: &Value,
-        result: &llmtrim_core::CompressResult,
         forwarded: Value,
         block_provenance: BTreeMap<(usize, u32), BlockProvenance>,
     ) -> Option<DeferredMemoCommit> {
-        if !config.memo || result.stages.iter().any(|s| s.applied && s.name == "ngram") {
+        if !config.memo || ngram_ran {
             return None;
         }
         Some(DeferredMemoCommit {
-            salt: salt.to_vec(),
+            #[cfg(test)]
+            salt: _salt.to_vec(),
+            hashes,
             original: Arc::new(original.clone()),
             forwarded: Arc::new(forwarded),
             block_provenance,
@@ -10961,6 +11016,7 @@ mod imp {
                 &mcp_body,
                 ProviderKind::Anthropic,
                 "sess-1".into(),
+                Some("sess-1"),
                 true,
                 None,
                 &RouteHint::default(),
@@ -10996,6 +11052,10 @@ mod imp {
             });
             let deferred = DeferredMemoCommit {
                 salt: b"test-salt".to_vec(),
+                hashes: Arc::new(llmtrim_core::memo::PrefixHashes::compute(
+                    b"test-salt",
+                    &orig_val,
+                )),
                 original: Arc::new(orig_val.clone()),
                 forwarded: Arc::new(fwd_val.clone()),
                 block_provenance: BTreeMap::new(),
@@ -11197,6 +11257,10 @@ mod imp {
                 tool_stub_ran: false,
                 deferred_memo: Some(DeferredMemoCommit {
                     salt: b"sse-test".to_vec(),
+                    hashes: Arc::new(llmtrim_core::memo::PrefixHashes::compute(
+                        b"sse-test",
+                        &orig_val,
+                    )),
                     original: Arc::new(orig_val.clone()),
                     forwarded: Arc::new(fwd_val.clone()),
                     block_provenance: BTreeMap::new(),
@@ -11257,6 +11321,10 @@ mod imp {
                 tool_stub_ran: false,
                 deferred_memo: Some(DeferredMemoCommit {
                     salt: b"sse-test".to_vec(),
+                    hashes: Arc::new(llmtrim_core::memo::PrefixHashes::compute(
+                        b"sse-test",
+                        &orig_val,
+                    )),
                     original: Arc::new(orig_val),
                     forwarded: Arc::new(fwd_val),
                     block_provenance: BTreeMap::new(),
@@ -11705,6 +11773,120 @@ mod imp {
                 store.get(&h_sse_ok).unwrap(),
                 b"payload-sse-ok",
                 "committed SSE content must keep admitted recall handles in RecallStore"
+            );
+        }
+
+        #[test]
+        fn repeated_tiny_haiku_ping_stays_passthrough_without_output_control_bloat() {
+            let memo = Memo::with_capacity(64);
+            let config = DenseConfig::auto();
+            let ping = serde_json::json!({
+                "model": "claude-haiku-4-5-20251001",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            let body = ping.to_string();
+
+            // Turn 1: verbatim passthrough (`original -> original`), commit memo.
+            let (out1, mut p1) = compress_blocking(
+                &config,
+                body.as_bytes(),
+                ProviderKind::Anthropic,
+                None,
+                &memo,
+                None,
+                None,
+            )
+            .expect("turn 1 should return passthrough");
+            assert_eq!(out1, body);
+            assert_eq!(p1.input_before, p1.input_after);
+            assert!(!p1.output_shaped);
+            p1.deferred_memo.take().unwrap().commit(&memo);
+
+            // Turn 2 (identical tiny ping): memo matches verbatim entry (`prefix_changed == false`),
+            // MUST still pass through verbatim instead of inflating with `output_control`!
+            let (out2, p2) = compress_blocking(
+                &config,
+                body.as_bytes(),
+                ProviderKind::Anthropic,
+                None,
+                &memo,
+                None,
+                None,
+            )
+            .expect("turn 2 should return passthrough");
+            assert_eq!(out2, body, "repeated tiny ping must not inflate with output_control");
+            assert_eq!(p2.input_before, p2.input_after);
+            assert!(!p2.output_shaped);
+        }
+
+        #[test]
+        fn delta_continuation_inherits_session_mcp_recall_and_fires_ccr() {
+            let memo = Memo::with_capacity(64);
+            let recall: crate::recall::SharedStore =
+                Arc::new(crate::recall::RecallStore::new(crate::recall::Limits::default()));
+            let mut config = DenseConfig::auto();
+            config.ccr_trigger_tokens = 800;
+            config.cost_gate_horizon_turns = 35;
+            config.ccr_recall_overhead_tokens = 600;
+            let sid = "sess-delta-ccr-test-001".to_string();
+
+            // Turn 1 (full request with tools[]): registers RecallCapability::McpTool for `sid`.
+            let full_turn = serde_json::json!({
+                "model": "claude-opus-5-6",
+                "system": [{"type": "text", "text": "System prompt", "cache_control": {"type": "ephemeral"}}],
+                "tools": [
+                    {"name": "mcp__llmtrim__llmtrim_recall_query", "description": "recall", "input_schema": {"type": "object"}},
+                    {"name": "Read", "description": "read file", "input_schema": {"type": "object"}}
+                ],
+                "messages": [{"role": "user", "content": "check src/lib.rs"}]
+            });
+            let _ = compress_blocking(
+                &config,
+                full_turn.to_string().as_bytes(),
+                ProviderKind::Anthropic,
+                None,
+                &memo,
+                Some(&recall),
+                Some(sid.clone()),
+            );
+
+            // Turn 2 (Anthropic server-side delta continuation: NO `tools[]`, orphan `tool_result`!).
+            let big_output = (0..180)
+                .map(|i| format!("row_{i:04}: status=ok metric_alpha={} metric_beta={} payload=abcdefghij", i * 7, i * 13))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let delta_turn = serde_json::json!({
+                "model": "claude-opus-5-6",
+                "system": [{"type": "text", "text": "delta stub"}],
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_prev_server_turn",
+                        "content": big_output,
+                        "cache_control": {"type": "ephemeral"}
+                    }]
+                }]
+            });
+            let (out, pending) = compress_blocking(
+                &config,
+                delta_turn.to_string().as_bytes(),
+                ProviderKind::Anthropic,
+                None,
+                &memo,
+                Some(&recall),
+                Some(sid),
+            )
+            .expect("delta turn should compress");
+            assert!(
+                out.contains("[llmtrim:ccr handle=r_"),
+                "delta continuation must inherit McpTool recall and fire CCR: {out}"
+            );
+            assert!(
+                pending.stage_savings.ccr > 500,
+                "expected >500 CCR tokens saved on delta turn, got {}",
+                pending.stage_savings.ccr
             );
         }
     }

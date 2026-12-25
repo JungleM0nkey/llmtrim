@@ -477,6 +477,26 @@ pub struct StatefulCompressResult {
     pub block_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
 }
 
+/// Zero-serialize stateful compression result keeping the compressed JSON [`Value`] in memory
+/// so `serve.rs` can run `memo::replay_with_hashes` and `attribution::attribute` directly over
+/// the `Value` before serializing once.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct StatefulValueCompressResult {
+    pub value: Value,
+    pub plan: Vec<gate::PlanEntry>,
+    pub provider: ProviderKind,
+    pub model: Option<String>,
+    pub tokenizer_label: String,
+    pub tokenizer_exact: bool,
+    pub input_tokens_before: tokenizer::Tokens,
+    pub input_tokens_after: tokenizer::Tokens,
+    pub frozen_input_tokens: tokenizer::Tokens,
+    pub stages: Vec<pipeline::StageReport>,
+    pub output_shaped: bool,
+    pub block_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
+}
+
 /// Internal stateful entrypoint carrying `live_tail_start`, prior-turn block provenance, and a
 /// [`session::SessionLookup`] host hook without changing public FFI/WASM signatures.
 #[doc(hidden)]
@@ -517,6 +537,51 @@ pub fn compress_with_session_value(
     toolout_passthrough: Vec<String>,
     session: &mut dyn session::SessionLookup,
 ) -> Result<StatefulCompressResult> {
+    let raw = compress_with_session_value_raw(
+        value,
+        provider,
+        config,
+        model_override,
+        live_tail_start,
+        prior_provenance,
+        toolout_passthrough,
+        session,
+    )?;
+    let request_json =
+        serde_json::to_string(&raw.value).context("failed to serialize compressed request")?;
+    Ok(StatefulCompressResult {
+        result: CompressResult {
+            request_json,
+            plan: raw.plan,
+            provider: raw.provider,
+            model: raw.model,
+            tokenizer_label: raw.tokenizer_label,
+            tokenizer_exact: raw.tokenizer_exact,
+            input_tokens_before: raw.input_tokens_before,
+            input_tokens_after: raw.input_tokens_after,
+            frozen_input_tokens: raw.frozen_input_tokens,
+            stages: raw.stages,
+            output_shaped: raw.output_shaped,
+        },
+        block_provenance: raw.block_provenance,
+    })
+}
+
+/// Zero-reparse AND zero-serialize variant of [`compress_with_session`]: returns the compressed
+/// JSON [`Value`] directly so callers (`serve.rs`) can run memo replay + attribution before a
+/// single final `serde_json::to_string`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn compress_with_session_value_raw(
+    value: Value,
+    provider: Option<ProviderKind>,
+    config: &config::DenseConfig,
+    model_override: Option<&str>,
+    live_tail_start: Option<usize>,
+    prior_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
+    toolout_passthrough: Vec<String>,
+    session: &mut dyn session::SessionLookup,
+) -> Result<StatefulValueCompressResult> {
     let kind = match provider {
         Some(k) => k,
         None => provider::detect(&value).context(
@@ -661,20 +726,18 @@ pub fn compress_with_session_value(
     );
     let block_provenance = req.block_provenance().clone();
 
-    Ok(StatefulCompressResult {
-        result: CompressResult {
-            request_json: req.to_json_string()?,
-            plan: outcome.plan,
-            provider: kind,
-            model,
-            tokenizer_label: counter.label().to_string(),
-            tokenizer_exact: counter.is_exact(),
-            input_tokens_before: outcome.input_tokens_before,
-            input_tokens_after: outcome.input_tokens_after,
-            frozen_input_tokens: outcome.frozen_input_tokens,
-            stages: outcome.stages,
-            output_shaped: config.output_control || config.output_compact_code,
-        },
+    Ok(StatefulValueCompressResult {
+        value: req.into_value(),
+        plan: outcome.plan,
+        provider: kind,
+        model,
+        tokenizer_label: counter.label().to_string(),
+        tokenizer_exact: counter.is_exact(),
+        input_tokens_before: outcome.input_tokens_before,
+        input_tokens_after: outcome.input_tokens_after,
+        frozen_input_tokens: outcome.frozen_input_tokens,
+        stages: outcome.stages,
+        output_shaped: config.output_control || config.output_compact_code,
         block_provenance,
     })
 }

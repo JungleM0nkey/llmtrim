@@ -262,9 +262,71 @@ pub(crate) fn message_text_pointers(messages: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Apply `f` to every content block of every array-content message, mutating each in
-/// place. The shared messages→content→blocks traversal for the per-block image transforms.
+/// Return the first message index in `messages[]` where image transforms (`ImageStage`) are
+/// cache-safe to run: never inside `FrozenPrefix` (`0..live_tail_start`) and never inside an
+/// explicit `cache_control`-frozen prefix (except a brand-new `tool_result` arriving at the
+/// final marked boundary, which enters the cache for the first time on this turn).
+pub(crate) fn live_image_start(req: &Request, messages: &[Value]) -> usize {
+    let mut start = req.live_tail_start().unwrap_or(0);
+    if let Some(frozen_until) = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| crate::cache_zone::has_cache_control(m))
+        .map(|(i, _)| i)
+        .max()
+    {
+        let last = messages.len().saturating_sub(1);
+        let is_first_arrival_last_tool_result = frozen_until == last
+            && messages[last]
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                });
+        let min_safe = if is_first_arrival_last_tool_result {
+            last
+        } else {
+            frozen_until + 1
+        };
+        start = start.max(min_safe);
+    }
+    start
+}
+
+fn block_has_image(b: &Value) -> bool {
+    match b.get("type").and_then(Value::as_str) {
+        Some("image" | "image_url" | "input_image") => true,
+        Some("tool_result") => b
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|inner| inner.iter().any(block_has_image)),
+        _ => false,
+    }
+}
+
+/// Apply `f` to every content block of every cache-safe live array-content message, mutating
+/// each in place. Pre-scans read-only so requests with no live image blocks never trigger
+/// `req.raw_mut()`'s full-body backup clone.
 pub(crate) fn for_each_content_block(req: &mut Request, mut f: impl FnMut(&mut Value)) {
+    let start = {
+        let Some(messages) = req.raw().get("messages").and_then(Value::as_array) else {
+            return;
+        };
+        let start = live_image_start(req, messages);
+        let has_live_image = messages.get(start..).is_some_and(|slice| {
+            slice.iter().any(|m| {
+                m.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(block_has_image))
+            })
+        });
+        if !has_live_image {
+            return;
+        }
+        start
+    };
     let Some(messages) = req
         .raw_mut()
         .get_mut("messages")
@@ -272,7 +334,7 @@ pub(crate) fn for_each_content_block(req: &mut Request, mut f: impl FnMut(&mut V
     else {
         return;
     };
-    for m in messages.iter_mut() {
+    for m in messages.iter_mut().skip(start) {
         let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
@@ -285,14 +347,16 @@ pub(crate) fn for_each_content_block(req: &mut Request, mut f: impl FnMut(&mut V
 /// Drop tools where `keep[i]` is false (shared by the adapters — tools is a
 /// top-level array in both wire formats).
 pub(crate) fn retain_tools_array(req: &mut Request, keep: &[bool]) {
-    if let Some(Value::Array(tools)) = req.raw_mut().get_mut("tools") {
-        let mut idx = 0usize;
-        tools.retain(|_| {
-            let k = keep.get(idx).copied().unwrap_or(true);
-            idx += 1;
-            k
-        });
-    }
+    req.mutate_tools(|tools_val| {
+        if let Value::Array(tools) = tools_val {
+            let mut idx = 0usize;
+            tools.retain(|_| {
+                let k = keep.get(idx).copied().unwrap_or(true);
+                idx += 1;
+                k
+            });
+        }
+    });
 }
 
 /// Truncate `s` to at most `max` chars, appending `…` when shortened.

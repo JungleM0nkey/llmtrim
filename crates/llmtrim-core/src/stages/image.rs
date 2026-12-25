@@ -105,4 +105,45 @@ mod tests {
             "resized to OpenAI cap"
         );
     }
+
+    #[test]
+    fn skips_frozen_prefix_images_and_only_downscales_live_tail() {
+        let big_uri = png_data_uri(1000);
+        let body = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "turn 0 frozen"},
+                    {"type": "image_url", "image_url": {"url": big_uri}}
+                ]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "turn 2 live"},
+                    {"type": "image_url", "image_url": {"url": big_uri}}
+                ]}
+            ]
+        });
+        let mut req = Request::from_value(ProviderKind::OpenAi, body);
+        req.set_live_tail_start(Some(2));
+        let counter = counter_for(ProviderKind::OpenAi, Some("gpt-4o")).unwrap();
+        let stages: Vec<Box<dyn Transform>> = vec![Box::new(ImageStage { detail: None })];
+        let _ = pipeline::run(&mut req, &OpenAiProvider, counter.as_ref(), &stages);
+
+        // Frozen turn 0 image MUST remain byte-identical (never decoded/resized).
+        assert_eq!(
+            req.raw()
+                .pointer("/messages/0/content/1/image_url/url")
+                .and_then(Value::as_str),
+            Some(big_uri.as_str()),
+            "frozen prefix image must not be touched"
+        );
+        // Live turn 2 image MUST be downscaled.
+        assert_ne!(
+            req.raw()
+                .pointer("/messages/2/content/1/image_url/url")
+                .and_then(Value::as_str),
+            Some(big_uri.as_str()),
+            "live tail image must be downscaled"
+        );
+    }
 }

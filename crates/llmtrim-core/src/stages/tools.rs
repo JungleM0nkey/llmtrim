@@ -81,27 +81,29 @@ const SCHEMA_KEYS: [&str; 2] = ["input_schema", "parameters"];
 /// `functionDeclarations[].parameters`. Tools without an object schema are skipped. Kept
 /// provider-agnostic so no new trait method is needed (matches `tools_used_in_history`).
 fn minify_tool_schemas(req: &mut Request, max_desc_chars: usize) {
-    let Some(Value::Array(tools)) = req.raw_mut().get_mut("tools") else {
-        return;
-    };
-    for tool in tools.iter_mut() {
-        // Gemini groups callables under `functionDeclarations`; each carries its own schema.
-        if let Some(decls) = tool
-            .get_mut("functionDeclarations")
-            .and_then(Value::as_array_mut)
-        {
-            for d in decls.iter_mut() {
-                minify_schema_at(d, max_desc_chars);
-            }
-            continue;
-        }
-        // OpenAI Chat nests the callable under `function`; Responses/Anthropic are flat.
-        let scope = match tool.get_mut("function").filter(|f| f.is_object()) {
-            Some(f) => f,
-            None => tool,
+    req.mutate_tools(|tools_val| {
+        let Value::Array(tools) = tools_val else {
+            return;
         };
-        minify_schema_at(scope, max_desc_chars);
-    }
+        for tool in tools.iter_mut() {
+            // Gemini groups callables under `functionDeclarations`; each carries its own schema.
+            if let Some(decls) = tool
+                .get_mut("functionDeclarations")
+                .and_then(Value::as_array_mut)
+            {
+                for d in decls.iter_mut() {
+                    minify_schema_at(d, max_desc_chars);
+                }
+                continue;
+            }
+            // OpenAI Chat nests the callable under `function`; Responses/Anthropic are flat.
+            let scope = match tool.get_mut("function").filter(|f| f.is_object()) {
+                Some(f) => f,
+                None => tool,
+            };
+            minify_schema_at(scope, max_desc_chars);
+        }
+    });
 }
 
 /// Minify whichever parameter-schema field (`input_schema` / `parameters`) is present on a
