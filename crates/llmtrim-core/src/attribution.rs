@@ -314,6 +314,11 @@ fn attribute_anthropic_block(
             let c = b.get("content").unwrap_or(b);
             (Bucket::ToolResult, count_text(c, counter))
         }
+        "image" => {
+            // Vision image blocks are billed by pixel dimensions (~1,200 tok typical),
+            // never by base64 JSON length (which would serialize & tokenize megabytes).
+            (Bucket::Text, 1200)
+        }
         _ => (Bucket::Text, count_value(b, counter)),
     };
     // tool_use names the tool directly; tool_result references it indirectly (no name on

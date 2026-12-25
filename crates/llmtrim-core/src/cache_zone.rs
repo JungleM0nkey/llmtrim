@@ -63,6 +63,71 @@ pub fn first_arrival_tool_result_pointers(req: &Request, provider: &dyn Provider
         .collect()
 }
 
+/// Returns the index of the brand-new `assistant` message (`messages.len() - 2`) when it is
+/// arriving as input for the **very first time** alongside the newest `user` message.
+///
+/// Strictly requires a warm memo (`live_tail_start == Some(s)` with `s > 0 && last - 1 >= s`)
+/// and no `cache_control` marker on `messages[last - 1]`, guaranteeing zero cache busts on
+/// Anthropic explicit-breakpoint caches or cold daemon restarts.
+pub fn first_arrival_assistant_index(req: &Request) -> Option<usize> {
+    let messages = req.raw().get("messages").and_then(Value::as_array)?;
+    if messages.len() < 2 {
+        return None;
+    }
+    let last = messages.len() - 1;
+    let asst = last - 1;
+    let live_start = req.live_tail_start()?;
+    if live_start == 0 || asst < live_start {
+        return None;
+    }
+    if messages[asst].get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    if messages[last].get("role").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    if has_cache_control(&messages[asst]) {
+        return None;
+    }
+    Some(asst)
+}
+
+/// Pointers to large first-arrival `user` text blocks in `messages[last]` (excluding
+/// `<system-reminder>` and hook wrappers) when `messages[last]` is in the `LiveTail`.
+pub fn first_arrival_user_text_pointers(req: &Request) -> Vec<(String, usize, u32)> {
+    let Some(messages) = req.raw().get("messages").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let Some(last) = messages.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    if let Some(live_start) = req.live_tail_start()
+        && last < live_start
+    {
+        return Vec::new();
+    }
+    if messages[last].get("role").and_then(Value::as_str) != Some("user") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match messages[last].get("content") {
+        Some(Value::String(_)) => {
+            out.push((format!("/messages/{last}/content"), last, 0));
+        }
+        Some(Value::Array(blocks)) => {
+            for (idx, block) in blocks.iter().enumerate() {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && block.get("text").and_then(Value::as_str).is_some()
+                {
+                    out.push((format!("/messages/{last}/content/{idx}/text"), last, idx as u32));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Does this pointer address the system/developer instructions?
 ///
 /// Instructions are never compressible, cached or not. They are the text the model *conditions

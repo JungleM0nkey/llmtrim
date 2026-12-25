@@ -264,6 +264,25 @@ impl Request {
         self.raw.pointer(pointer).and_then(Value::as_str)
     }
 
+    /// Mutate the top-level `tools` array in place without triggering a full-request backup
+    /// clone of `messages[]` inside an active transaction.
+    pub fn mutate_tools(&mut self, f: impl FnOnce(&mut Value)) {
+        if self.raw.get("tools").is_none() {
+            return;
+        }
+        if let Some(tx) = self.tx.as_mut() {
+            tx.touched_tools = true;
+            if tx.full_backup.is_none()
+                && let Some(old_tools) = self.raw.get("tools").cloned()
+            {
+                tx.undo.push(("/tools".to_string(), old_tools));
+            }
+        }
+        if let Some(tools) = self.raw.get_mut("tools") {
+            f(tools);
+        }
+    }
+
     /// Replace the value at a JSON pointer. Returns `false` if the pointer is absent.
     pub fn set(&mut self, pointer: &str, value: Value) -> bool {
         match self.raw.pointer_mut(pointer) {

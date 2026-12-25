@@ -186,6 +186,9 @@ impl Transform for ToolOutputStage {
         // Lossy classification and windowing ordinarily remain restricted to the live zone.
         let pointers = crate::cache_zone::compressible_pointers(req, provider);
         let first_arrival = crate::cache_zone::first_arrival_tool_result_pointers(req, provider);
+        if pointers.is_empty() && first_arrival.is_empty() {
+            return Ok(());
+        }
 
         let ctx = Ctx {
             max_lines: self.max_lines,
@@ -227,23 +230,41 @@ impl Transform for ToolOutputStage {
             mode: ModeSetting::Aggressive,
         };
 
-        // Build one request-derived ask for both the ordinary and recoverable boundary paths.
-        // The boundary is frozen by its marker, so its preceding user ask may be frozen too.
-        let query: HashSet<String> = provider
-            .content_text_pointers(req)
-            .into_iter()
-            .filter_map(|p| {
-                let text = req.get_str(&p)?;
-                // Cheap line-count prefilter on the borrowed text avoids cloning and
-                // normalizing megabyte conversation segments that will be discarded anyway.
-                if text.lines().count() >= self.min_lines {
-                    return None;
-                }
-                let (normalized, _) = normalize::normalize(text);
-                Some(lex_words(&normalized))
-            })
-            .flatten()
-            .collect();
+        // Compute the request-derived query lazily ONLY when at least one non-exempt candidate
+        // can actually reach lossy windowing (`>= min_lines`). Scanning & normalizing 200+
+        // frozen historical messages when nothing in the live zone is large enough to window
+        // burned ~25–30 ms on every warm Opus turn.
+        let needs_query = first_arrival.iter().any(|p| {
+            !exempt.contains(p)
+                && req.recovery_hint(p).is_some()
+                && req
+                    .get_str(p)
+                    .is_some_and(|s| s.lines().count() >= self.min_lines)
+        }) || pointers.iter().any(|p| {
+            !exempt.contains(p)
+                && req
+                    .get_str(p)
+                    .is_some_and(|s| s.lines().count() >= self.min_lines)
+        });
+        let query: HashSet<String> = if needs_query {
+            provider
+                .content_text_pointers(req)
+                .into_iter()
+                .filter_map(|p| {
+                    let text = req.get_str(&p)?;
+                    // Cheap line-count prefilter on the borrowed text avoids cloning and
+                    // normalizing megabyte conversation segments that will be discarded anyway.
+                    if text.lines().count() >= self.min_lines {
+                        return None;
+                    }
+                    let (normalized, _) = normalize::normalize(text);
+                    Some(lex_words(&normalized))
+                })
+                .flatten()
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         for pointer in first_arrival {
             let Some(raw) = req.get_str(&pointer) else {

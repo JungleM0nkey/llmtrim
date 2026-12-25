@@ -1,0 +1,11 @@
+[package]
+name = "llmtrim-front"
+description = "Zero-dependency fail-open front-door proxy for llmtrim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

@@ -75,18 +75,15 @@ impl Transform for DedupDeltaStage {
         provider: &dyn Provider,
         _plan: &mut Vec<PlanEntry>,
     ) -> Result<()> {
+        // Deduplicate exact-repeat base64 image blocks inside LiveTail Anthropic `tool_result`
+        // arrays (e.g. repeated `Read` of identical PNG/JPEG screenshots). Strictly cache-safe:
+        // never mutates `FrozenPrefix` (`0..live_tail_start` or `cache_control`-frozen turns).
+        dedup_live_tool_result_images(req);
+
         let index = ToolInvocationIndex::from_request(req);
         if index.results().is_empty() {
             return Ok(());
         }
-
-        // Snapshot raw incoming text before any mutation so ancestors are always read verbatim
-        // from the incoming request (no RAM lookup dependency).
-        let raw_texts: Vec<Option<String>> = index
-            .results()
-            .iter()
-            .map(|r| req.get_str(&r.pointer).map(str::to_string))
-            .collect();
 
         // Candidate pointers: strictly `LiveTail` intersected with `cache_safe` so explicit
         // provider `cache_control` frozen prefixes are NEVER mutated even when `live_tail_start`
@@ -106,6 +103,17 @@ impl Transform for DedupDeltaStage {
                 .collect(),
             None => cache_safe,
         };
+        if candidate_ptrs.is_empty() {
+            return Ok(());
+        }
+
+        // Snapshot raw incoming text before any mutation so ancestors are always read verbatim
+        // from the incoming request (no RAM lookup dependency).
+        let raw_texts: Vec<Option<String>> = index
+            .results()
+            .iter()
+            .map(|r| req.get_str(&r.pointer).map(str::to_string))
+            .collect();
 
         let assume_rtk = req.assume_rtk_shell();
         let rtk_max = req.rtk_passthrough_max_tokens();
@@ -172,12 +180,17 @@ impl Transform for DedupDeltaStage {
                 }
             }
 
+            // Peel trailing volatile `<system-reminder>...</system-reminder>` blocks ONLY for
+            // hashing/diffing so Claude Code reminders that vary across turns never defeat exact
+            // dedup or clean diffs, while preserving the current turn's reminder verbatim.
+            let (curr_body, curr_reminder) = split_system_reminder(curr_raw);
+
             // Normalize optional line-number prefixes (`  42→code` / `  42\tcode`) for FileRead.
             let is_file_read = matches!(target_key, TargetKey::FileRead { .. });
             let curr_norm = if is_file_read {
-                strip_line_numbers(curr_raw)
+                strip_line_numbers(curr_body)
             } else {
-                NormalizedText::unchanged(curr_raw)
+                NormalizedText::unchanged(curr_body)
             };
             let curr_hash = stable_hash64(curr_norm.text.as_bytes());
             let curr_len = curr_norm.text.len();
@@ -201,10 +214,14 @@ impl Transform for DedupDeltaStage {
                     TargetKey::FileRead { canonical_path, .. } => canonical_path.as_str(),
                     TargetKey::IdempotentTool { tool_name, .. } => tool_name.as_str(),
                 };
-                let replacement = format!(
+                let mut replacement = format!(
                     "[llmtrim:dedup] Unchanged since earlier {} of `{}` in current context (tool_use_id={}, {} lines, hash={:016x}).",
                     inv.tool_name, target_label, anc_id, curr_norm.line_count, curr_hash
                 );
+                if let Some(rem) = curr_reminder {
+                    replacement.push('\n');
+                    replacement.push_str(rem);
+                }
                 if estimate_tokens(&replacement) < estimate_tokens(curr_raw) {
                     mutated_indices.insert(idx);
                     mutations.push((
@@ -259,7 +276,8 @@ impl Transform for DedupDeltaStage {
                 continue;
             };
 
-            let base_norm = strip_line_numbers(base_raw);
+            let (base_body, _) = split_system_reminder(base_raw);
+            let base_norm = strip_line_numbers(base_body);
             let diff_body = TextDiff::from_lines(&base_norm.text, &curr_norm.text)
                 .unified_diff()
                 .context_radius(self.context_lines)
@@ -273,10 +291,16 @@ impl Transform for DedupDeltaStage {
                 .recovery_hint(&rec.pointer)
                 .map(|h| format!(" | recall={h}"))
                 .unwrap_or_default();
-            let candidate_out = format!(
+            let mut candidate_out = format!(
                 "[llmtrim:delta vs tool_use_id={anc_id} `{canonical_path}` | {}->{} lines{recall_suffix}]\nUnchanged lines omitted; unified diff (post-edit +line numbers authoritative; re-Read file if full verbatim text is needed for Edit):\n{diff_body}",
                 base_norm.line_count, curr_norm.line_count
             );
+            if let Some(rem) = curr_reminder {
+                if !candidate_out.ends_with('\n') {
+                    candidate_out.push('\n');
+                }
+                candidate_out.push_str(rem);
+            }
 
             let delta_tokens = estimate_tokens(&candidate_out);
             if (delta_tokens as f32) < (raw_tokens as f32 * self.max_diff_token_ratio) {
@@ -382,6 +406,26 @@ fn strip_single_line_number(line: &str) -> Option<&str> {
     }
 }
 
+/// Peel trailing `<system-reminder>...</system-reminder>` block(s) from a tool result so
+/// volatile reminder text appended by Claude Code never breaks exact-match dedup or clean diffs,
+/// while returning the reminder slice intact for verbatim re-attachment.
+fn split_system_reminder(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim_end();
+    if !trimmed.ends_with("</system-reminder>") {
+        return (raw, None);
+    }
+    let Some(start) = raw.find("<system-reminder>") else {
+        return (raw, None);
+    };
+    let body = raw[..start].trim_end_matches(['\r', '\n']);
+    let reminder = &raw[start..];
+    if body.is_empty() {
+        (raw, None)
+    } else {
+        (body, Some(reminder))
+    }
+}
+
 fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
@@ -391,6 +435,129 @@ fn stable_hash64(bytes: &[u8]) -> u64 {
     bytes.len().hash(&mut h);
     bytes.hash(&mut h);
     h.finish()
+}
+
+/// Deduplicate exact-repeat base64 image blocks inside LiveTail Anthropic `tool_result` arrays
+/// against identical earlier verbatim `tool_result` images in the current request (`0..turn_idx`).
+/// Replaces only exact byte-identical base64 repeats with a concise `[llmtrim:dedup]` text block
+/// referencing the earlier `tool_use_id`, preserving any `cache_control` marker on the block.
+fn dedup_live_tool_result_images(req: &mut Request) {
+    let mutations: Vec<(String, usize, u32, Value)> = {
+        let Some(messages) = req.raw().get("messages").and_then(Value::as_array) else {
+            return;
+        };
+        let live_start = crate::provider::live_image_start(req, messages);
+        if live_start >= messages.len() {
+            return;
+        }
+        // Quick read-only check: only scan earlier turns if the live tail actually has an image
+        // inside a non-error `tool_result`.
+        let has_live_tr_image = messages[live_start..].iter().any(|m| {
+            m.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && !b.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                            && b.get("content")
+                                .and_then(Value::as_array)
+                                .is_some_and(|inner| {
+                                    inner.iter().any(|p| {
+                                        p.get("type").and_then(Value::as_str) == Some("image")
+                                            && p.pointer("/source/type").and_then(Value::as_str)
+                                                == Some("base64")
+                                            && p.pointer("/source/data")
+                                                .and_then(Value::as_str)
+                                                .is_some()
+                                    })
+                                })
+                    })
+                })
+        });
+        if !has_live_tr_image {
+            return;
+        }
+
+        // Index earlier verbatim base64 images `(media_type, data_len, hash) -> (turn_idx, call_id, data)`.
+        let mut seen: std::collections::HashMap<(&str, usize, u64), (usize, String, &str)> =
+            std::collections::HashMap::new();
+        let mut out = Vec::new();
+        for (turn_idx, msg) in messages.iter().enumerate() {
+            let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for (block_idx, block) in blocks.iter().enumerate() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result")
+                    || block
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let call_id = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("earlier");
+                let Some(parts) = block.get("content").and_then(Value::as_array) else {
+                    continue;
+                };
+                for (part_idx, part) in parts.iter().enumerate() {
+                    if part.get("type").and_then(Value::as_str) != Some("image")
+                        || part.pointer("/source/type").and_then(Value::as_str) != Some("base64")
+                    {
+                        continue;
+                    }
+                    let Some(data) = part.pointer("/source/data").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if data.len() < 256 {
+                        continue;
+                    }
+                    let media_type = part
+                        .pointer("/source/media_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image");
+                    let h = stable_hash64(data.as_bytes());
+                    let key = (media_type, data.len(), h);
+                    if turn_idx >= live_start
+                        && let Some((anc_turn, anc_id, anc_data)) = seen.get(&key)
+                        && *anc_turn < turn_idx
+                        && *anc_data == data
+                    {
+                        let approx_bytes = (data.len() * 3) / 4;
+                        let mut repl = serde_json::json!({
+                            "type": "text",
+                            "text": format!(
+                                "[llmtrim:dedup] Identical image already in current context (tool_use_id={anc_id}, {media_type}, ~{approx_bytes} bytes, hash={h:016x})."
+                            )
+                        });
+                        if let Some(cc) = part.get("cache_control")
+                            && let Some(obj) = repl.as_object_mut()
+                        {
+                            obj.insert("cache_control".to_string(), cc.clone());
+                        }
+                        out.push((
+                            format!("/messages/{turn_idx}/content/{block_idx}/content/{part_idx}"),
+                            turn_idx,
+                            block_idx as u32,
+                            repl,
+                        ));
+                    } else {
+                        seen.entry(key)
+                            .or_insert_with(|| (turn_idx, call_id.to_string(), data));
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    for (ptr, turn_idx, block_idx, repl) in mutations {
+        if req.set(&ptr, repl) {
+            req.record_block_provenance(turn_idx, block_idx, BlockProvenance::Dedup);
+        }
+    }
 }
 
 fn ancestor_was_compressed(
@@ -465,10 +632,11 @@ fn find_exact_ancestor<'a>(
         let Some(raw) = raw_texts[idx].as_deref() else {
             continue;
         };
+        let (body, _) = split_system_reminder(raw);
         let norm = if is_file_read {
-            strip_line_numbers(raw)
+            strip_line_numbers(body)
         } else {
-            NormalizedText::unchanged(raw)
+            NormalizedText::unchanged(body)
         };
         if norm.text.len() == curr_len && stable_hash64(norm.text.as_bytes()) == curr_hash {
             return Some((r, idx));
@@ -695,5 +863,107 @@ mod tests {
             out.starts_with("[llmtrim:dedup]"),
             "identical repeat slice at turn 4 must dedup against verbatim turn 2 even with stale live_tail_start: {out}"
         );
+    }
+
+    #[test]
+    fn dedup_delta_ignores_volatile_system_reminder_while_preserving_live_reminder() {
+        let file_body = numbered_file(
+            &(1..=120)
+                .map(|i| format!("pub fn sym_{i:03}() -> usize {{ {i} }}"))
+                .collect::<Vec<_>>(),
+        );
+        let read1 = format!(
+            "{file_body}\n<system-reminder>\nOld reminder turn 1.\n</system-reminder>"
+        );
+        let read2 = format!(
+            "{file_body}\n<system-reminder>\nFresh reminder turn 4: important note.\n</system-reminder>"
+        );
+        let body = json!({
+            "model": "claude-opus-5-6",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_r1", "name": "Read", "input": {"file_path": "src/m.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_r1", "content": read1}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_r2", "name": "Read", "input": {"file_path": "src/m.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_r2", "content": read2, "cache_control": {"type": "ephemeral"}}
+                ]}
+            ]
+        });
+        let mut req = Request::from_value(ProviderKind::Anthropic, body);
+        req.set_live_tail_start(Some(2));
+        let p = for_kind(ProviderKind::Anthropic);
+        DedupDeltaStage::default()
+            .apply(&mut req, p.as_ref(), &mut Vec::new())
+            .unwrap();
+
+        let out = req.get_str("/messages/3/content/0/content").unwrap();
+        assert!(out.starts_with("[llmtrim:dedup]"), "must dedup despite differing reminder: {out}");
+        assert!(
+            out.contains("<system-reminder>\nFresh reminder turn 4: important note.\n</system-reminder>"),
+            "must preserve live system-reminder verbatim: {out}"
+        );
+    }
+
+    #[test]
+    fn dedup_delta_deduplicates_exact_repeat_tool_result_base64_image_in_live_tail() {
+        let img_b64 = "A".repeat(4096);
+        let body = json!({
+            "model": "claude-opus-5-6",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_img1", "name": "Read", "input": {"file_path": "shots/zoom.png"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_img1", "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}}
+                    ]}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t_img2", "name": "Read", "input": {"file_path": "shots/zoom.png"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t_img2", "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}}
+                    ], "cache_control": {"type": "ephemeral"}}
+                ]}
+            ]
+        });
+        let mut req = Request::from_value(ProviderKind::Anthropic, body);
+        req.set_live_tail_start(Some(2));
+        let p = for_kind(ProviderKind::Anthropic);
+        let counter = crate::tokenizer::counter_for(ProviderKind::Anthropic, Some("claude-opus-5-6")).unwrap();
+        let stages: Vec<Box<dyn Transform>> = vec![Box::new(DedupDeltaStage::default())];
+        let outcome = crate::pipeline::run(&mut req, p.as_ref(), counter.as_ref(), &stages);
+
+        assert!(outcome.stages[0].applied, "image dedup must pass InputTokens gate");
+        assert!(
+            outcome.input_tokens_after.0 + 1000 < outcome.input_tokens_before.0,
+            "expected ~1200 image tokens saved: {} -> {}",
+            outcome.input_tokens_before.0,
+            outcome.input_tokens_after.0
+        );
+        // Frozen turn 1 image remains untouched verbatim.
+        assert_eq!(
+            req.raw().pointer("/messages/1/content/0/content/0/type").and_then(Value::as_str),
+            Some("image")
+        );
+        // Live turn 3 duplicate image replaced with `[llmtrim:dedup]` text back-reference.
+        assert_eq!(
+            req.raw().pointer("/messages/3/content/0/content/0/type").and_then(Value::as_str),
+            Some("text")
+        );
+        let dedup_text = req
+            .raw()
+            .pointer("/messages/3/content/0/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(dedup_text.starts_with("[llmtrim:dedup] Identical image"), "got: {dedup_text}");
+        assert!(dedup_text.contains("tool_use_id=t_img1"), "got: {dedup_text}");
     }
 }
