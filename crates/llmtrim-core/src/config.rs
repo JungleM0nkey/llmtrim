@@ -185,6 +185,14 @@ pub struct DenseConfig {
     pub cost_gate_horizon_turns: u16,
     /// Expected cache rebuilds over the horizon (used for explicit-write backends).
     pub cost_gate_expected_rebuilds: f32,
+    /// Estimated round-trip token overhead for one CCR recall query + slice response.
+    pub ccr_recall_overhead_tokens: usize,
+    /// Minimum raw tokens before `stages::ccr` compacts a first-arrival `assistant` text block
+    /// (`0` disables assistant-text CCR).
+    pub ccr_assistant_text_tokens: usize,
+    /// Minimum raw tokens before `stages::ccr` compacts a succeeded first-arrival `Write`
+    /// `tool_use.input.content` (and `2×` for `Bash`/`PowerShell` `command`; `0` disables).
+    pub ccr_tool_use_tokens: usize,
     /// Treat compact shell outputs under `rtk_passthrough_max_tokens` as `PreCompactedShell`
     /// so `toolout` skips lossy middle-clipping on transparent `rtk` PreToolUse hook outputs.
     pub assume_rtk_shell: bool,
@@ -323,6 +331,9 @@ impl DenseConfig {
             ccr_expected_recall_prob: 0.10,
             cost_gate_horizon_turns: 10,
             cost_gate_expected_rebuilds: 0.25,
+            ccr_recall_overhead_tokens: 1500,
+            ccr_assistant_text_tokens: 1500,
+            ccr_tool_use_tokens: 800,
             assume_rtk_shell: false,
             rtk_passthrough_max_tokens: 1200,
             toolout_max_lines: 40,
@@ -400,6 +411,44 @@ impl DenseConfig {
                 .filter(|&v| v > 0)
             {
                 auto.rtk_passthrough_max_tokens = n;
+            }
+            if let Some(n) = table
+                .get("ccr_trigger_tokens")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+            {
+                auto.ccr_trigger_tokens = n;
+            }
+            if let Some(n) = table
+                .get("cost_gate_horizon_turns")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|&v| v > 0)
+            {
+                auto.cost_gate_horizon_turns = n;
+            }
+            if let Some(n) = table
+                .get("ccr_recall_overhead_tokens")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+            {
+                auto.ccr_recall_overhead_tokens = n;
+            }
+            if let Some(n) = table
+                .get("ccr_assistant_text_tokens")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| usize::try_from(v).ok())
+            {
+                auto.ccr_assistant_text_tokens = n;
+            }
+            if let Some(n) = table
+                .get("ccr_tool_use_tokens")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| usize::try_from(v).ok())
+            {
+                auto.ccr_tool_use_tokens = n;
             }
             return Ok(auto);
         }
@@ -628,6 +677,11 @@ pub(crate) const RUNTIME_ONLY_KEYS: &[&str] = &[
     "toolout_passthrough",
     "assume_rtk_shell",
     "rtk_passthrough_max_tokens",
+    "ccr_trigger_tokens",
+    "cost_gate_horizon_turns",
+    "ccr_recall_overhead_tokens",
+    "ccr_assistant_text_tokens",
+    "ccr_tool_use_tokens",
 ];
 
 /// The resolved config-file path (`LLMTRIM_CONFIG`, else `$XDG_CONFIG_HOME`/`$HOME/.config` +
@@ -1069,6 +1123,21 @@ pub struct RuntimeConfig {
     /// Optional token ceiling override for compact-shell passthrough when `assume_rtk_shell` is
     /// enabled. Env `LLMTRIM_RTK_PASSTHROUGH_MAX_TOKENS` or file `rtk_passthrough_max_tokens`.
     pub rtk_passthrough_max_tokens: Option<usize>,
+    /// Optional CCR trigger threshold override. Env `LLMTRIM_CCR_TRIGGER_TOKENS` or file
+    /// `ccr_trigger_tokens`.
+    pub ccr_trigger_tokens: Option<usize>,
+    /// Optional CCR cache-replay horizon turns override. Env `LLMTRIM_COST_GATE_HORIZON_TURNS`
+    /// or file `cost_gate_horizon_turns`.
+    pub cost_gate_horizon_turns: Option<u16>,
+    /// Optional CCR recall round-trip overhead estimate override. Env
+    /// `LLMTRIM_CCR_RECALL_OVERHEAD_TOKENS` or file `ccr_recall_overhead_tokens`.
+    pub ccr_recall_overhead_tokens: Option<usize>,
+    /// Optional first-arrival assistant-text CCR threshold (`0` disables). Env
+    /// `LLMTRIM_CCR_ASSISTANT_TEXT_TOKENS` or file `ccr_assistant_text_tokens`.
+    pub ccr_assistant_text_tokens: Option<usize>,
+    /// Optional first-arrival succeeded `tool_use` CCR threshold (`0` disables). Env
+    /// `LLMTRIM_CCR_TOOL_USE_TOKENS` or file `ccr_tool_use_tokens`.
+    pub ccr_tool_use_tokens: Option<usize>,
 }
 
 impl RuntimeConfig {
@@ -1198,6 +1267,28 @@ impl RuntimeConfig {
                     fint("rtk_passthrough_max_tokens").and_then(|n| usize::try_from(n).ok())
                 })
                 .filter(|n| *n > 0),
+            ccr_trigger_tokens: env_set("LLMTRIM_CCR_TRIGGER_TOKENS")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| fint("ccr_trigger_tokens").and_then(|n| usize::try_from(n).ok()))
+                .filter(|n| *n > 0),
+            cost_gate_horizon_turns: env_set("LLMTRIM_COST_GATE_HORIZON_TURNS")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| fint("cost_gate_horizon_turns").and_then(|n| u16::try_from(n).ok()))
+                .filter(|n| *n > 0),
+            ccr_recall_overhead_tokens: env_set("LLMTRIM_CCR_RECALL_OVERHEAD_TOKENS")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| {
+                    fint("ccr_recall_overhead_tokens").and_then(|n| usize::try_from(n).ok())
+                })
+                .filter(|n| *n > 0),
+            ccr_assistant_text_tokens: env_set("LLMTRIM_CCR_ASSISTANT_TEXT_TOKENS")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| {
+                    fint("ccr_assistant_text_tokens").and_then(|n| usize::try_from(n).ok())
+                }),
+            ccr_tool_use_tokens: env_set("LLMTRIM_CCR_TOOL_USE_TOKENS")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| fint("ccr_tool_use_tokens").and_then(|n| usize::try_from(n).ok())),
         }
     }
 }

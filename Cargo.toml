@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/llmtrim-core",
   "crates/llmtrim-cli",
+  "crates/llmtrim-front",
   "crates/llmtrim-ledger",
   "crates/llmtrim-uniffi",
   "crates/llmtrim-wasm",
@@ -14,6 +15,7 @@ members = [
 default-members = [
   "crates/llmtrim-core",
   "crates/llmtrim-cli",
+  "crates/llmtrim-front",
   "crates/llmtrim-ledger",
   "crates/llmtrim-uniffi",
   "crates/llmtrim-wasm",

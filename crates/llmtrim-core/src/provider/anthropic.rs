@@ -194,13 +194,15 @@ impl Provider for AnthropicProvider {
     }
 
     fn truncate_tool_descriptions(&self, req: &mut Request, max_chars: usize) {
-        if let Some(Value::Array(tools)) = req.raw_mut().get_mut("tools") {
-            for t in tools.iter_mut() {
-                if let Some(Value::String(d)) = t.get_mut("description") {
-                    super::truncate_chars(d, max_chars);
+        req.mutate_tools(|tools_val| {
+            if let Value::Array(tools) = tools_val {
+                for t in tools.iter_mut() {
+                    if let Some(Value::String(d)) = t.get_mut("description") {
+                        super::truncate_chars(d, max_chars);
+                    }
                 }
             }
-        }
+        });
     }
 
     fn answer_text(&self, response: &Value) -> Option<String> {

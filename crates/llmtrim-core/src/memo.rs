@@ -198,8 +198,18 @@ impl PrefixHasher {
 }
 
 #[derive(Debug, Clone)]
+enum MemoPayload {
+    /// Forwarded item was semantically identical to the incoming original item (modulo
+    /// `cache_control`). Storing zero bytes avoids pinning megabyte base64 screenshots in RAM
+    /// and skips deep-cloning frozen items on every turn replay.
+    VerbatimOriginal,
+    /// Forwarded item differed from the incoming original item (compressed/mutated).
+    Compressed(Value),
+}
+
+#[derive(Debug, Clone)]
 struct MemoEntry {
-    value: Value,
+    payload: MemoPayload,
     provenance: BTreeMap<u32, BlockProvenance>,
     emitted_handles: Vec<String>,
 }
@@ -209,24 +219,122 @@ impl MemoEntry {
         let emitted_handles = extract_recall_handles(&value);
         let provenance = infer_item_provenance(&value);
         Self {
-            value,
+            payload: MemoPayload::Compressed(value),
             provenance,
             emitted_handles,
         }
     }
 
-    fn with_provenance(value: Value, mut provenance: BTreeMap<u32, BlockProvenance>) -> Self {
-        let inferred = infer_item_provenance(&value);
+    fn from_forwarded(
+        original: &Value,
+        forwarded: &Value,
+        mut provenance: BTreeMap<u32, BlockProvenance>,
+    ) -> Self {
+        if values_eq_ignoring_cache_control(original, forwarded) {
+            return Self {
+                payload: MemoPayload::VerbatimOriginal,
+                provenance,
+                emitted_handles: Vec::new(),
+            };
+        }
+        let inferred = infer_item_provenance(forwarded);
         for (idx, prov) in inferred {
             provenance.entry(idx).or_insert(prov);
         }
-        let emitted_handles = extract_recall_handles(&value);
+        let emitted_handles = extract_recall_handles(forwarded);
         Self {
-            value,
+            payload: MemoPayload::Compressed(forwarded.clone()),
             provenance,
             emitted_handles,
         }
     }
+}
+
+/// Zero-allocation semantic equality check ignoring client-ephemeral `"cache_control"` keys.
+fn values_eq_ignoring_cache_control(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|(xi, yi)| values_eq_ignoring_cache_control(xi, yi))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            let x_len = x.keys().filter(|k| k.as_str() != "cache_control").count();
+            let y_len = y.keys().filter(|k| k.as_str() != "cache_control").count();
+            if x_len != y_len {
+                return false;
+            }
+            for (k, xv) in x {
+                if k == "cache_control" {
+                    continue;
+                }
+                let Some(yv) = y.get(k) else {
+                    return false;
+                };
+                if !values_eq_ignoring_cache_control(xv, yv) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Pre-computed per-message prefix hashes for one request so `serve.rs` hashes megabyte
+/// conversations ONCE and reuses the hashes across `inspect_prefix`, `replay`, and `record`.
+#[derive(Debug, Clone, Default)]
+pub struct PrefixHashes {
+    entries: Vec<(usize, PrefixHash)>,
+    envelope_key: Option<PrefixHash>,
+    tools_key: Option<PrefixHash>,
+}
+
+impl PrefixHashes {
+    /// Compute the full hash chain over `original` once for `salt`.
+    pub fn compute(salt: &[u8], original: &Value) -> Self {
+        let Some((_, orig_msgs)) = conversation(original) else {
+            return Self::default();
+        };
+        let mut hasher = PrefixHasher::new(salt);
+        let mut entries = Vec::with_capacity(orig_msgs.len());
+        for (idx, orig) in orig_msgs.iter().enumerate() {
+            let h = hasher.push_value(orig);
+            entries.push((idx, h));
+        }
+        let envelope_key = orig_msgs.first().map(|first| {
+            let mut eh = PrefixHasher::new(salt);
+            eh.push(b"envelope|");
+            eh.push_value(first)
+        });
+        let tools_key = tools_hash_key(salt, original);
+        Self {
+            entries,
+            envelope_key,
+            tools_key,
+        }
+    }
+}
+
+/// Detailed result of [`replay_detailed`] / [`replay_with_hashes`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplayOutcome {
+    /// Number of leading conversation messages matched in the memo.
+    pub reused_count: usize,
+    /// `true` iff at least one replayed conversation slot, envelope field, or `tools` entry
+    /// differs semantically from `original` (i.e. a compressed prefix is being preserved).
+    /// `false` when every matched entry was recorded verbatim (`original -> original`), so
+    /// callers can still safely pass through an uncompacted turn that inflated (`after >= before`)
+    /// without busting any compressed prompt cache.
+    pub prefix_changed: bool,
+    /// `true` iff `compressed` was actually modified in place during replay (requiring token
+    /// recounting). When `false`, `compressed` already holds the exact replayed bytes.
+    pub mutated_compressed: bool,
 }
 
 /// Pre-pipeline inspection of an incoming request against the turn memo.
@@ -284,8 +392,15 @@ impl Memo {
         None
     }
 
+    fn get_payload(&self, key: PrefixHash) -> Option<MemoPayload> {
+        self.get_entry(key).map(|e| e.payload)
+    }
+
     fn get(&self, key: PrefixHash) -> Option<Value> {
-        self.get_entry(key).map(|e| e.value)
+        match self.get_payload(key)? {
+            MemoPayload::Compressed(v) => Some(v),
+            MemoPayload::VerbatimOriginal => None,
+        }
     }
 
     /// Metadata-only lookup for `inspect_prefix`: avoids deep-cloning the stored message
@@ -581,17 +696,23 @@ fn tools_hash_key(salt: &[u8], original: &Value) -> Option<PrefixHash> {
 /// prior per-block compression provenance, and deduplicated recall handles emitted in frozen
 /// turns so the host can touch active pins in `O(handles)` time.
 pub fn inspect_prefix(memo: &Memo, salt: &[u8], original: &Value) -> PrefixInspection {
+    inspect_prefix_with_hashes(memo, salt, original).0
+}
+
+/// Like [`inspect_prefix`], also returning the pre-computed [`PrefixHashes`] for reuse in
+/// [`replay_with_hashes`] and [`record_with_provenance_and_hashes`] (single hash pass per turn).
+pub fn inspect_prefix_with_hashes(
+    memo: &Memo,
+    salt: &[u8],
+    original: &Value,
+) -> (PrefixInspection, PrefixHashes) {
     if memo.cap == 0 {
-        return PrefixInspection::default();
+        return (PrefixInspection::default(), PrefixHashes::default());
     }
-    let Some((_, orig_msgs)) = conversation(original) else {
-        return PrefixInspection::default();
-    };
-    let mut hasher = PrefixHasher::new(salt);
+    let hashes = PrefixHashes::compute(salt, original);
     let mut inspection = PrefixInspection::default();
     let mut seen_handles = HashSet::new();
-    for (idx, orig) in orig_msgs.iter().enumerate() {
-        let h = hasher.push_value(orig);
+    for &(idx, h) in &hashes.entries {
         let Some((provenance, handles)) = memo.get_meta(h) else {
             break;
         };
@@ -605,21 +726,17 @@ pub fn inspect_prefix(memo: &Memo, salt: &[u8], original: &Value) -> PrefixInspe
             }
         }
     }
-    inspection
+    (inspection, hashes)
 }
 
-/// Build the [`PrefixPlan`] linking each original message to the compressed item at its
-/// aligned slot. Returns `None` (→ fallback) if either side lacks a conversation array or the
-/// arrays don't align by a 0/1 leading-system offset.
-fn plan<'a>(salt: &[u8], original: &'a Value, compressed: &Value) -> Option<PrefixPlan<'a>> {
+fn plan_from_hashes<'a>(
+    hashes: &PrefixHashes,
+    original: &'a Value,
+    compressed: &Value,
+) -> Option<PrefixPlan<'a>> {
     let (_, orig_msgs) = conversation(original)?;
     let (key, comp_msgs) = conversation(compressed)?;
 
-    // The only structural change a stage makes to the array is prepending ONE leading `system`
-    // message (output-control / n-gram legend, when there wasn't already a leading system one).
-    // Every conversation turn keeps its relative order and content slot. So the compressed array
-    // is either the same length, or exactly one longer with a fresh leading system message. Any
-    // other delta means a stage reshaped the array in a way we don't model — bail to fallback.
     let role0 = |arr: &[Value]| -> Option<String> {
         arr.first()
             .and_then(|m| m.get("role"))
@@ -637,36 +754,20 @@ fn plan<'a>(salt: &[u8], original: &'a Value, compressed: &Value) -> Option<Pref
         _ => return None,
     };
 
-    let mut hasher = PrefixHasher::new(salt);
-    let mut entries = Vec::with_capacity(orig_msgs.len());
-    for (idx, orig) in orig_msgs.iter().enumerate() {
-        let h = hasher.push_value(orig);
-        // Whole compressed item at the aligned slot (not just `content`). Chat messages put
-        // text under `content`; OpenAI Responses agent turns put tool results under `output`
-        // and call args under `arguments` - freezing only `content` left those items out of
-        // the memo and re-broke the provider cache on every subsequent turn.
+    let mut entries = Vec::with_capacity(hashes.entries.len());
+    for &(idx, h) in &hashes.entries {
         if comp_msgs.get(idx + offset).is_some() {
             entries.push((idx, h));
         } else {
-            // A hole would break the contiguous-prefix invariant; stop so we never reuse past it.
             break;
         }
     }
-    // Envelope: top-level fields outside the turn array. Hash identity from salt + first
-    // original message so the same conversation reuses one sticky envelope; a new chat
-    // (different first message) starts clean.
-    let envelope_key = orig_msgs.first().map(|first| {
-        let mut eh = PrefixHasher::new(salt);
-        eh.push(b"envelope|");
-        eh.push_value(first)
-    });
-    let tools_key = tools_hash_key(salt, original);
     Some(PrefixPlan {
         entries,
         offset,
         key,
-        envelope_key,
-        tools_key,
+        envelope_key: hashes.envelope_key,
+        tools_key: hashes.tools_key,
         original_msgs: orig_msgs.as_slice(),
     })
 }
@@ -684,38 +785,84 @@ fn plan<'a>(salt: &[u8], original: &'a Value, compressed: &Value) -> Option<Pref
 /// i.e. behavior identical to no memo). Pure and synchronous; never panics; on any
 /// structural surprise it makes no change and returns 0 (full stateless fallback).
 pub fn apply(memo: &Memo, salt: &[u8], original: &Value, compressed: &mut Value) -> usize {
-    let reused = replay(memo, salt, original, compressed);
-    record(memo, salt, original, compressed);
-    reused
+    let hashes = PrefixHashes::compute(salt, original);
+    let outcome = replay_with_hashes(memo, &hashes, original, compressed);
+    record_with_provenance_and_hashes(memo, &hashes, original, compressed, &BTreeMap::new());
+    outcome.reused_count
 }
 
 /// Replay an already-recorded contiguous prefix without mutating the memo. This split lets callers
 /// decide whether the resulting request is actually forwarded before committing new entries.
 pub fn replay(memo: &Memo, salt: &[u8], original: &Value, compressed: &mut Value) -> usize {
+    replay_detailed(memo, salt, original, compressed).reused_count
+}
+
+/// Replay with full [`ReplayOutcome`] (distinguishing verbatim passthrough hits from compressed
+/// prefix hits, and reporting whether `compressed` was actually mutated).
+pub fn replay_detailed(
+    memo: &Memo,
+    salt: &[u8],
+    original: &Value,
+    compressed: &mut Value,
+) -> ReplayOutcome {
     if memo.cap == 0 {
-        return 0;
+        return ReplayOutcome::default();
     }
-    let Some(plan) = plan(salt, original, compressed) else {
-        return 0;
+    let hashes = PrefixHashes::compute(salt, original);
+    replay_with_hashes(memo, &hashes, original, compressed)
+}
+
+/// Zero-rehash variant of [`replay_detailed`] reusing [`PrefixHashes`] from
+/// [`inspect_prefix_with_hashes`].
+pub fn replay_with_hashes(
+    memo: &Memo,
+    hashes: &PrefixHashes,
+    original: &Value,
+    compressed: &mut Value,
+) -> ReplayOutcome {
+    if memo.cap == 0 {
+        return ReplayOutcome::default();
+    }
+    let Some(plan) = plan_from_hashes(hashes, original, compressed) else {
+        return ReplayOutcome::default();
     };
-    let mut reused: Vec<(usize, Value)> = Vec::new();
+    let mut reused: Vec<(usize, MemoPayload)> = Vec::new();
     for (idx, h) in &plan.entries {
-        match memo.get(*h) {
-            Some(stored) => reused.push((*idx, stored)),
+        match memo.get_payload(*h) {
+            Some(payload) => reused.push((*idx, payload)),
             None => break,
         }
     }
     let reused_count = reused.len();
+    let mut prefix_changed = false;
+    let mut mutated_compressed = false;
     if reused_count > 0
         && let Some(comp_msgs) = compressed.get_mut(plan.key).and_then(Value::as_array_mut)
     {
-        for (idx, stored) in reused {
-            if let Some(slot) = comp_msgs.get_mut(idx + plan.offset) {
-                // Freeze tool-result `output`, function-call `arguments`, and chat `content`
-                // from the stored item. Take `cache_control` from this request only: replaying
-                // a stale marker next to the client's new one exceeds Anthropic's max of 4.
-                let current = plan.original_msgs.get(idx).unwrap_or(slot);
-                *slot = replay_with_current_ephemeral_fields(&stored, current);
+        for (idx, payload) in reused {
+            let Some(slot) = comp_msgs.get_mut(idx + plan.offset) else {
+                continue;
+            };
+            let current = plan.original_msgs.get(idx).unwrap_or(slot);
+            match payload {
+                MemoPayload::VerbatimOriginal => {
+                    // Frozen item was forwarded verbatim previously: keep `slot` untouched if
+                    // it still matches `current` (0 clones!), else restore `current` verbatim
+                    // (which already carries this turn's `cache_control`).
+                    if !values_eq_ignoring_cache_control(slot, current) {
+                        *slot = current.clone();
+                        mutated_compressed = true;
+                    }
+                }
+                MemoPayload::Compressed(stored) => {
+                    if !values_eq_ignoring_cache_control(&stored, current) {
+                        prefix_changed = true;
+                    }
+                    if !values_eq_ignoring_cache_control(slot, &stored) {
+                        *slot = replay_with_current_ephemeral_fields(&stored, current);
+                        mutated_compressed = true;
+                    }
+                }
             }
         }
         // Restore sticky envelope (instructions/system) from the first forward of this
@@ -731,27 +878,52 @@ pub fn replay(memo: &Memo, salt: &[u8], original: &Value, compressed: &mut Value
                 if k == "tools" {
                     continue;
                 }
-                let current = original.get(k).or_else(|| root.get(k)).cloned();
+                let orig_field = original.get(k);
+                if orig_field.is_none_or(|o| !values_eq_ignoring_cache_control(v, o)) {
+                    prefix_changed = true;
+                }
+                if root
+                    .get(k)
+                    .is_some_and(|cur| values_eq_ignoring_cache_control(v, cur))
+                {
+                    continue;
+                }
+                let current = orig_field.or_else(|| root.get(k)).cloned();
                 let replayed = current
                     .as_ref()
                     .map(|current| replay_with_current_ephemeral_fields(v, current))
                     .unwrap_or_else(|| strip_ephemeral_fields(v));
                 root.insert(k.clone(), replayed);
+                mutated_compressed = true;
             }
         }
         if let Some(tk) = plan.tools_key
             && let Some(stored_tools) = memo.get(tk)
             && let Some(root) = compressed.as_object_mut()
         {
-            let current = original.get("tools").or_else(|| root.get("tools")).cloned();
-            let replayed = current
-                .as_ref()
-                .map(|current| replay_with_current_ephemeral_fields(&stored_tools, current))
-                .unwrap_or_else(|| strip_ephemeral_fields(&stored_tools));
-            root.insert("tools".into(), replayed);
+            let orig_tools = original.get("tools");
+            if orig_tools.is_none_or(|o| !values_eq_ignoring_cache_control(&stored_tools, o)) {
+                prefix_changed = true;
+            }
+            if !root
+                .get("tools")
+                .is_some_and(|cur| values_eq_ignoring_cache_control(&stored_tools, cur))
+            {
+                let current = orig_tools.or_else(|| root.get("tools")).cloned();
+                let replayed = current
+                    .as_ref()
+                    .map(|current| replay_with_current_ephemeral_fields(&stored_tools, current))
+                    .unwrap_or_else(|| strip_ephemeral_fields(&stored_tools));
+                root.insert("tools".into(), replayed);
+                mutated_compressed = true;
+            }
         }
     }
-    reused_count
+    ReplayOutcome {
+        reused_count,
+        prefix_changed,
+        mutated_compressed,
+    }
 }
 
 /// Record exactly the conversation items that the caller selected for forwarding.
@@ -771,27 +943,41 @@ pub fn record_with_provenance(
     if memo.cap == 0 {
         return;
     }
-    let Some(plan) = plan(salt, original, forwarded) else {
+    let hashes = PrefixHashes::compute(salt, original);
+    record_with_provenance_and_hashes(memo, &hashes, original, forwarded, provenance);
+}
+
+/// Zero-rehash variant of [`record_with_provenance`] reusing [`PrefixHashes`] from
+/// [`inspect_prefix_with_hashes`].
+pub fn record_with_provenance_and_hashes(
+    memo: &Memo,
+    hashes: &PrefixHashes,
+    original: &Value,
+    forwarded: &Value,
+    provenance: &BTreeMap<(usize, u32), BlockProvenance>,
+) {
+    if memo.cap == 0 {
+        return;
+    }
+    let Some(plan) = plan_from_hashes(hashes, original, forwarded) else {
         return;
     };
     let forwarded_msgs = forwarded.get(plan.key).and_then(Value::as_array);
     for (idx, h) in plan.entries {
-        // Prefer the post-selection item (may differ from the pre-gate compress when a
-        // caller swaps bodies). Skip if the slot vanished.
-        let Some(to_store) = forwarded_msgs
-            .and_then(|a| a.get(idx + plan.offset))
-            .cloned()
-        else {
+        let Some(to_store) = forwarded_msgs.and_then(|a| a.get(idx + plan.offset)) else {
             continue;
         };
         let msg_prov: BTreeMap<u32, BlockProvenance> = provenance
             .range((idx, 0)..=(idx, u32::MAX))
             .map(|(&(_, b), &p)| (b, p))
             .collect();
-        memo.put_entry(h, MemoEntry::with_provenance(to_store, msg_prov));
+        let entry = match plan.original_msgs.get(idx) {
+            Some(orig_msg) => MemoEntry::from_forwarded(orig_msg, to_store, msg_prov),
+            None => MemoEntry::from_value(to_store.clone()),
+        };
+        memo.put_entry(h, entry);
     }
     if let Some(ek) = plan.envelope_key {
-        // Rebuild envelope from the *forwarded* body (post-gates), first-write-wins via put.
         let mut env = serde_json::Map::new();
         if let Some(v) = forwarded.get("instructions") {
             env.insert("instructions".into(), v.clone());

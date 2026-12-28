@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use serde_json::Value;
+
 use crate::gate::{GateKind, PlanEntry, Scope, Transform};
 use crate::ir::Request;
 use crate::provider::Provider;
@@ -46,14 +48,63 @@ pub struct PipelineOutcome {
     pub frozen_input_tokens: Tokens,
 }
 
-/// Tokens over the content text segments the model reads (system + messages).
+/// Approximate vision token cost per embedded image block (matches Anthropic's typical
+/// `(w*h)/750` vision billing and `attribution.rs`). Including this in `count_content` lets
+/// `InputTokens`-gated stages like `dedup_delta` accurately measure duplicate-image savings
+/// without decoding base64 payloads.
+const TOKENS_PER_IMAGE_BLOCK: usize = 1200;
+
+fn count_images_in_block(b: &Value) -> usize {
+    match b.get("type").and_then(Value::as_str) {
+        Some("image" | "image_url" | "input_image") => 1,
+        Some("tool_result") => b
+            .get("content")
+            .and_then(Value::as_array)
+            .map_or(0, |inner| inner.iter().map(count_images_in_block).sum()),
+        _ => 0,
+    }
+}
+
+fn count_image_tokens(req: &Request) -> usize {
+    let raw = req.raw();
+    let mut images = 0usize;
+    if let Some(arr) = raw
+        .get("messages")
+        .or_else(|| raw.get("input"))
+        .and_then(Value::as_array)
+    {
+        for m in arr {
+            if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    images += count_images_in_block(b);
+                }
+            }
+        }
+    } else if let Some(contents) = raw.get("contents").and_then(Value::as_array) {
+        for c in contents {
+            if let Some(parts) = c.get("parts").and_then(Value::as_array) {
+                for p in parts {
+                    if p.pointer("/inlineData/data").is_some()
+                        || p.pointer("/inline_data/data").is_some()
+                    {
+                        images += 1;
+                    }
+                }
+            }
+        }
+    }
+    images * TOKENS_PER_IMAGE_BLOCK
+}
+
+/// Tokens over the content text segments the model reads (system + messages) plus image blocks.
 fn count_content(req: &Request, provider: &dyn Provider, counter: &dyn TokenCounter) -> usize {
-    provider
+    let text_tokens: usize = provider
         .content_text_pointers(req)
         .iter()
         .filter_map(|p| req.get_str(p))
         .map(|s| counter.count(s))
-        .sum()
+        .sum();
+    text_tokens + count_image_tokens(req)
 }
 
 /// Like [`count_content`] but memoizes per-segment counts across the pipeline run: a content
@@ -67,7 +118,7 @@ fn count_content_cached(
     counter: &dyn TokenCounter,
     cache: &mut HashMap<String, usize>,
 ) -> usize {
-    provider
+    let text_tokens: usize = provider
         .content_text_pointers(req)
         .iter()
         .filter_map(|p| req.get_str(p))
@@ -79,7 +130,8 @@ fn count_content_cached(
                 c
             }
         })
-        .sum()
+        .sum();
+    text_tokens + count_image_tokens(req)
 }
 
 /// Tokens over the tool/function schemas (resent every call — Stage G prunes them).

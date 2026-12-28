@@ -259,18 +259,20 @@ impl Provider for OpenAiProvider {
     }
 
     fn truncate_tool_descriptions(&self, req: &mut Request, max_chars: usize) {
-        if let Some(Value::Array(tools)) = req.raw_mut().get_mut("tools") {
-            for t in tools.iter_mut() {
-                // Description lives under `function` (Chat) or at the top level (Responses).
-                let desc = match t.get_mut("function").and_then(Value::as_object_mut) {
-                    Some(f) => f.get_mut("description"),
-                    None => t.get_mut("description"),
-                };
-                if let Some(Value::String(d)) = desc {
-                    super::truncate_chars(d, max_chars);
+        req.mutate_tools(|tools_val| {
+            if let Value::Array(tools) = tools_val {
+                for t in tools.iter_mut() {
+                    // Description lives under `function` (Chat) or at the top level (Responses).
+                    let desc = match t.get_mut("function").and_then(Value::as_object_mut) {
+                        Some(f) => f.get_mut("description"),
+                        None => t.get_mut("description"),
+                    };
+                    if let Some(Value::String(d)) = desc {
+                        super::truncate_chars(d, max_chars);
+                    }
                 }
             }
-        }
+        });
     }
 
     fn answer_text(&self, response: &Value) -> Option<String> {
@@ -362,10 +364,34 @@ impl Provider for OpenAiProvider {
 /// `messages[].content[]` and Responses `input[].content[]`.
 fn each_oa_image_block(req: &mut Request, mut f: impl FnMut(&mut Value)) {
     if is_responses(req) {
+        let start = {
+            let Some(items) = req.raw().get("input").and_then(Value::as_array) else {
+                return;
+            };
+            let start = req.live_tail_start().unwrap_or(0);
+            let has_live_image = items.get(start..).is_some_and(|slice| {
+                slice.iter().any(|item| {
+                    item.get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|blocks| {
+                            blocks.iter().any(|b| {
+                                matches!(
+                                    b.get("type").and_then(Value::as_str),
+                                    Some("image_url" | "input_image" | "image")
+                                )
+                            })
+                        })
+                })
+            });
+            if !has_live_image {
+                return;
+            }
+            start
+        };
         let Some(items) = req.raw_mut().get_mut("input").and_then(Value::as_array_mut) else {
             return;
         };
-        for item in items.iter_mut() {
+        for item in items.iter_mut().skip(start) {
             if let Some(blocks) = item.get_mut("content").and_then(Value::as_array_mut) {
                 for b in blocks.iter_mut() {
                     f(b);

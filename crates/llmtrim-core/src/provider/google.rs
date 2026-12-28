@@ -196,22 +196,24 @@ impl Provider for GoogleProvider {
     }
 
     fn truncate_tool_descriptions(&self, req: &mut Request, max_chars: usize) {
-        let Some(tools) = req.raw_mut().get_mut("tools").and_then(Value::as_array_mut) else {
-            return;
-        };
-        for t in tools.iter_mut() {
-            let Some(decls) = t
-                .get_mut("functionDeclarations")
-                .and_then(Value::as_array_mut)
-            else {
-                continue;
+        req.mutate_tools(|tools_val| {
+            let Some(tools) = tools_val.as_array_mut() else {
+                return;
             };
-            for d in decls.iter_mut() {
-                if let Some(Value::String(s)) = d.get_mut("description") {
-                    super::truncate_chars(s, max_chars);
+            for t in tools.iter_mut() {
+                let Some(decls) = t
+                    .get_mut("functionDeclarations")
+                    .and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                for d in decls.iter_mut() {
+                    if let Some(Value::String(s)) = d.get_mut("description") {
+                        super::truncate_chars(s, max_chars);
+                    }
                 }
             }
-        }
+        });
     }
 
     fn answer_text(&self, response: &Value) -> Option<String> {
@@ -230,9 +232,30 @@ impl Provider for GoogleProvider {
     }
 
     fn downscale_images(&self, req: &mut Request) {
-        // Walk contents[].parts[].inline_data {mime_type, data}. Cap the long edge at
-        // Gemini's effective image resolution (quality-neutral — Gemini downsamples to it
-        // anyway).
+        // Walk live contents[].parts[].inline_data {mime_type, data}. Skip frozen prefix and
+        // pre-scan read-only before triggering `raw_mut()`.
+        let start = {
+            let Some(contents) = req.raw().get("contents").and_then(Value::as_array) else {
+                return;
+            };
+            let start = req.live_tail_start().unwrap_or(0);
+            let has_live_image = contents.get(start..).is_some_and(|slice| {
+                slice.iter().any(|c| {
+                    c.get("parts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|p| {
+                                p.pointer("/inlineData/data").is_some()
+                                    || p.pointer("/inline_data/data").is_some()
+                            })
+                        })
+                })
+            });
+            if !has_live_image {
+                return;
+            }
+            start
+        };
         let Some(contents) = req
             .raw_mut()
             .get_mut("contents")
@@ -240,7 +263,7 @@ impl Provider for GoogleProvider {
         else {
             return;
         };
-        for c in contents.iter_mut() {
+        for c in contents.iter_mut().skip(start) {
             let Some(parts) = c.get_mut("parts").and_then(Value::as_array_mut) else {
                 continue;
             };

@@ -106,8 +106,10 @@ fn stages_for(_provider: ProviderKind, config: &config::DenseConfig) -> Vec<Box<
             expected_recall_prob: config.ccr_expected_recall_prob,
             horizon_turns: config.cost_gate_horizon_turns,
             expected_rebuilds: config.cost_gate_expected_rebuilds,
+            recall_overhead_tokens: config.ccr_recall_overhead_tokens,
             allow_cli_recall: config.ccr_allow_cli_recall,
-            ..stages::CcrStage::default()
+            assistant_text_tokens: config.ccr_assistant_text_tokens,
+            tool_use_tokens: config.ccr_tool_use_tokens,
         }));
     }
     // Stage T (input, lossy): compress tool outputs (logs/diffs/grep) first, so the
@@ -262,13 +264,34 @@ pub fn model_is_reasoning_capable(model_id: &str) -> bool {
     capability::model_is_reasoning_capable(model_id)
 }
 
+fn messages_have_tool_blocks(raw: &Value) -> bool {
+    raw.get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m.get("role").and_then(Value::as_str) == Some("tool")
+                    || m.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                    || m.get("content").and_then(Value::as_array).is_some_and(|blocks| {
+                        blocks.iter().any(|b| {
+                            matches!(
+                                b.get("type").and_then(Value::as_str),
+                                Some("tool_use" | "tool_result" | "server_tool_use")
+                            )
+                        })
+                    })
+            })
+        })
+}
+
 /// Zero-clone structural routing over an already-parsed request JSON [`Value`].
-/// Fast-paths agent requests (`tools[]` non-empty) in O(1) without cloning the request body.
+/// Fast-paths agent requests (`tools[]` non-empty or tool blocks in `messages[]`) in O(1) without
+/// cloning the request body.
 pub fn route_value(raw: &Value, kind: ProviderKind) -> &'static str {
     if raw
         .get("tools")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty())
+        || messages_have_tool_blocks(raw)
     {
         return "agent";
     }
@@ -287,6 +310,7 @@ pub fn route(req: &Request, provider: &dyn provider::Provider) -> &'static str {
         .get("tools")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty())
+        || messages_have_tool_blocks(raw)
     {
         return "agent";
     }
@@ -453,6 +477,26 @@ pub struct StatefulCompressResult {
     pub block_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
 }
 
+/// Zero-serialize stateful compression result keeping the compressed JSON [`Value`] in memory
+/// so `serve.rs` can run `memo::replay_with_hashes` and `attribution::attribute` directly over
+/// the `Value` before serializing once.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct StatefulValueCompressResult {
+    pub value: Value,
+    pub plan: Vec<gate::PlanEntry>,
+    pub provider: ProviderKind,
+    pub model: Option<String>,
+    pub tokenizer_label: String,
+    pub tokenizer_exact: bool,
+    pub input_tokens_before: tokenizer::Tokens,
+    pub input_tokens_after: tokenizer::Tokens,
+    pub frozen_input_tokens: tokenizer::Tokens,
+    pub stages: Vec<pipeline::StageReport>,
+    pub output_shaped: bool,
+    pub block_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
+}
+
 /// Internal stateful entrypoint carrying `live_tail_start`, prior-turn block provenance, and a
 /// [`session::SessionLookup`] host hook without changing public FFI/WASM signatures.
 #[doc(hidden)]
@@ -493,6 +537,51 @@ pub fn compress_with_session_value(
     toolout_passthrough: Vec<String>,
     session: &mut dyn session::SessionLookup,
 ) -> Result<StatefulCompressResult> {
+    let raw = compress_with_session_value_raw(
+        value,
+        provider,
+        config,
+        model_override,
+        live_tail_start,
+        prior_provenance,
+        toolout_passthrough,
+        session,
+    )?;
+    let request_json =
+        serde_json::to_string(&raw.value).context("failed to serialize compressed request")?;
+    Ok(StatefulCompressResult {
+        result: CompressResult {
+            request_json,
+            plan: raw.plan,
+            provider: raw.provider,
+            model: raw.model,
+            tokenizer_label: raw.tokenizer_label,
+            tokenizer_exact: raw.tokenizer_exact,
+            input_tokens_before: raw.input_tokens_before,
+            input_tokens_after: raw.input_tokens_after,
+            frozen_input_tokens: raw.frozen_input_tokens,
+            stages: raw.stages,
+            output_shaped: raw.output_shaped,
+        },
+        block_provenance: raw.block_provenance,
+    })
+}
+
+/// Zero-reparse AND zero-serialize variant of [`compress_with_session`]: returns the compressed
+/// JSON [`Value`] directly so callers (`serve.rs`) can run memo replay + attribution before a
+/// single final `serde_json::to_string`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn compress_with_session_value_raw(
+    value: Value,
+    provider: Option<ProviderKind>,
+    config: &config::DenseConfig,
+    model_override: Option<&str>,
+    live_tail_start: Option<usize>,
+    prior_provenance: BTreeMap<(usize, u32), session::BlockProvenance>,
+    toolout_passthrough: Vec<String>,
+    session: &mut dyn session::SessionLookup,
+) -> Result<StatefulValueCompressResult> {
     let kind = match provider {
         Some(k) => k,
         None => provider::detect(&value).context(
@@ -594,6 +683,36 @@ pub fn compress_with_session_value(
                 hints.insert(rec.pointer.clone(), handle);
             }
         }
+        // Pre-admit cache-safe first-arrival non-tool_result CCR candidates (succeeded large
+        // Write/Bash tool_use inputs, huge assistant text, huge pasted user text).
+        let extra_user_min = (config.ccr_trigger_tokens / 2).saturating_mul(2).max(2500);
+        for cand in stages::ccr::first_arrival_extra_ccr_candidates(
+            &req,
+            config.ccr_tool_use_tokens,
+            config.ccr_assistant_text_tokens,
+            extra_user_min,
+        ) {
+            if hints.contains_key(&cand.pointer) {
+                continue;
+            }
+            let Some(raw) = req.get_str(&cand.pointer) else {
+                continue;
+            };
+            let target_hint = Some(match &cand.kind {
+                stages::ccr::ExtraCcrKind::WriteToolUse { path } => format!("write:{path}"),
+                stages::ccr::ExtraCcrKind::ShellToolUse { tool_name } => format!("shell:{tool_name}"),
+                stages::ccr::ExtraCcrKind::AssistantText => "assistant:text".to_string(),
+                stages::ccr::ExtraCcrKind::UserText => "user:text".to_string(),
+            });
+            let meta = session::RecoverableMeta {
+                session_id: session_id.clone(),
+                tool_use_id: cand.call_id,
+                target_hint,
+            };
+            if let Some(handle) = session.store_recoverable(meta, std::sync::Arc::from(raw)) {
+                hints.insert(cand.pointer, handle);
+            }
+        }
         req.set_recovery_hints(hints);
     }
 
@@ -607,20 +726,18 @@ pub fn compress_with_session_value(
     );
     let block_provenance = req.block_provenance().clone();
 
-    Ok(StatefulCompressResult {
-        result: CompressResult {
-            request_json: req.to_json_string()?,
-            plan: outcome.plan,
-            provider: kind,
-            model,
-            tokenizer_label: counter.label().to_string(),
-            tokenizer_exact: counter.is_exact(),
-            input_tokens_before: outcome.input_tokens_before,
-            input_tokens_after: outcome.input_tokens_after,
-            frozen_input_tokens: outcome.frozen_input_tokens,
-            stages: outcome.stages,
-            output_shaped: config.output_control || config.output_compact_code,
-        },
+    Ok(StatefulValueCompressResult {
+        value: req.into_value(),
+        plan: outcome.plan,
+        provider: kind,
+        model,
+        tokenizer_label: counter.label().to_string(),
+        tokenizer_exact: counter.is_exact(),
+        input_tokens_before: outcome.input_tokens_before,
+        input_tokens_after: outcome.input_tokens_after,
+        frozen_input_tokens: outcome.frozen_input_tokens,
+        stages: outcome.stages,
+        output_shaped: config.output_control || config.output_compact_code,
         block_provenance,
     })
 }
@@ -647,6 +764,21 @@ fn resolve_routed_config(
     }
     if base.tool_stub_mode != defaults.tool_stub_mode {
         routed.tool_stub_mode = base.tool_stub_mode.clone();
+    }
+    if base.ccr_trigger_tokens != defaults.ccr_trigger_tokens {
+        routed.ccr_trigger_tokens = base.ccr_trigger_tokens;
+    }
+    if base.cost_gate_horizon_turns != defaults.cost_gate_horizon_turns {
+        routed.cost_gate_horizon_turns = base.cost_gate_horizon_turns;
+    }
+    if base.ccr_recall_overhead_tokens != defaults.ccr_recall_overhead_tokens {
+        routed.ccr_recall_overhead_tokens = base.ccr_recall_overhead_tokens;
+    }
+    if base.ccr_assistant_text_tokens != defaults.ccr_assistant_text_tokens {
+        routed.ccr_assistant_text_tokens = base.ccr_assistant_text_tokens;
+    }
+    if base.ccr_tool_use_tokens != defaults.ccr_tool_use_tokens {
+        routed.ccr_tool_use_tokens = base.ccr_tool_use_tokens;
     }
     routed
 }
